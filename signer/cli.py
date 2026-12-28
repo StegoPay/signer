@@ -175,7 +175,7 @@ def cmd_run() -> int:
     unset = sorted(n for n in policy.max_fee if n not in policy.max_fee_24h)
     if unset:
         logging.warning("policy.yaml has no max_fee_per_24h for %s: using %dx max_fee per 24 h. Set your own limits "
-                        "(see the template in the signer README) and restart.", ", ".join(unset),
+                        "(template: signer/default_policy.py in github.com/StegoPay/signer) and restart.", ", ".join(unset),
                         LEGACY_BUDGET_MULTIPLE)
     wallet = Wallet(store.load_seed(d, _seed_key()))
     Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE))).run_forever()
