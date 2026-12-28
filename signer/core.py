@@ -75,10 +75,19 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
         raise Refuse(f"no max_fee set for {network} in policy.yaml")
     if insp.fee > cap:
         raise Refuse(f"fee {insp.fee} over policy max {cap}")
+    budget = policy.fee_budget(network)
+    if journal.spent_24h(f"fee:{network}") + insp.fee > budget:
+        raise Refuse(f"network fees on {network} would pass max_fee_per_24h ({budget}) in the last 24 h")
     if not insp.signing_paths:
         raise Refuse("nothing to sign")
+    # A transaction must move something. (A zero entry alongside a real transfer is fine: closing a Solana token
+    # account returns its rent that way.) Otherwise a compromised engine could spend fees on empty transactions.
+    if insp.transfers and not any(t.amount > 0 for t in insp.transfers):
+        raise Refuse("transaction moves nothing (every transfer is zero); refusing")
+    if any(t.amount < 0 for t in insp.transfers):
+        raise Refuse("negative transfer amount")
 
-    wkey, spend = None, None
+    wkey, spends = None, [(f"fee:{network}", insp.fee)] if insp.fee > 0 else []
     if kind == "sweep":
         for p in insp.signing_paths:
             if not (_is_deposit_path(family, p) or (p == hp and p == insp.fee_payer_path)):
@@ -99,11 +108,17 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
         if len(insp.transfers) != 1:
             raise Refuse("gas top-up must have exactly one recipient")
         t = insp.transfers[0]
+        if t.amount <= 0:
+            raise Refuse("gas top-up of zero; refusing")
         if not _same_address(network, t.to, target) or t.asset != native:
             raise Refuse("gas top-up recipient is not your deposit address at that index")
         tcap = policy.topup_cap(network)
         if tcap < 0 or t.amount > tcap:
             raise Refuse(f"gas top-up {t.amount} over policy max {tcap}")
+        tbudget = policy.topup_budget(network)
+        if journal.spent_24h(f"topup:{network}") + t.amount > tbudget:
+            raise Refuse(f"gas top-ups on {network} would pass gas_topup.max_per_24h ({tbudget}) in the last 24 h")
+        spends.append((f"topup:{network}", t.amount))
 
     elif kind == "withdrawal":
         w = payload.get("withdrawal") or {}
@@ -119,6 +134,8 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
             raise Refuse(f"{asset_id} is not in allowed_assets")
         tag = w.get("destination_tag")
         amount = int(str(w.get("amount")))
+        if amount <= 0:
+            raise Refuse("withdrawal of zero; refusing")
         if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""),
                                                     w.get("withdrawal_id"), asset_id, w.get("to"), tag, str(amount)):
             raise Refuse("authorization does not match (not signed by your backend)")
@@ -143,7 +160,7 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
                 raise Refuse(f"amount over max_per_withdrawal ({per})")
             if journal.spent_24h(asset_id) + amount > daily:
                 raise Refuse(f"over max_per_24h ({daily}) for {asset_id}")
-            spend = (asset_id, amount)
+            spends.append((asset_id, amount))
         wkey = f"{wk}:{w['withdrawal_id']}"
         prior = journal.withdrawal_job(wkey)
         if prior is not None:
@@ -152,4 +169,4 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
         raise Refuse(f"unknown job kind {kind}")
 
     signed = ns.sign(network, kind, tx, wallet, insp)
-    return {"status": "signed", "signed": signed}, wkey, spend
+    return {"status": "signed", "signed": signed}, wkey, spends

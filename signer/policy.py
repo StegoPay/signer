@@ -12,6 +12,11 @@ class PolicyError(ValueError):
     pass
 
 
+# Older policy files have no daily fee / top-up budgets. They still get one, so a compromised engine can't spend
+# gas without limit: this many times the per-transaction cap, per rolling 24 h. Set the real numbers in policy.yaml.
+LEGACY_BUDGET_MULTIPLE = 200
+
+
 def _int(v, what) -> int:
     try:
         n = int(str(v))
@@ -45,12 +50,16 @@ class Policy:
         self.max_fee = {n: _int(v, f"max_fee.{n}") for n, v in fees.items()}
         self.max_topup = {n: _int(v, f"gas_topup.max_amount.{n}")
                           for n, v in ((data.get("gas_topup") or {}).get("max_amount") or {}).items()}
+        # rolling 24 h totals: every fee the signer agrees to pay, and every gas top-up it sends
+        self.max_fee_24h = {n: _int(v, f"max_fee_per_24h.{n}") for n, v in (data.get("max_fee_per_24h") or {}).items()}
+        self.max_topup_24h = {n: _int(v, f"gas_topup.max_per_24h.{n}")
+                              for n, v in ((data.get("gas_topup") or {}).get("max_per_24h") or {}).items()}
         self.cold: dict[str, set[str]] = {}
         for n, addrs in (data.get("cold_addresses") or {}).items():
             if n not in NETWORKS:
                 raise PolicyError(f"unknown network {n} in cold_addresses")
             self.cold[n] = {str(a) for a in addrs or []}
-        for n in list(self.max_fee) + list(self.max_topup):
+        for n in list(self.max_fee) + list(self.max_topup) + list(self.max_fee_24h) + list(self.max_topup_24h):
             if n not in NETWORKS:
                 raise PolicyError(f"unknown network {n}")
         self.digest = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -69,6 +78,20 @@ class Policy:
 
     def topup_cap(self, network: str) -> int:
         return self.max_topup.get(network, -1)
+
+    def fee_budget(self, network: str) -> int:
+        """Most this signer pays in network fees on this network per rolling 24 h. -1 = refuse everything."""
+        if network in self.max_fee_24h:
+            return self.max_fee_24h[network]
+        cap = self.fee_cap(network)
+        return cap * LEGACY_BUDGET_MULTIPLE if cap >= 0 else -1
+
+    def topup_budget(self, network: str) -> int:
+        """Most this signer sends as gas top-ups on this network per rolling 24 h. -1 = refuse everything."""
+        if network in self.max_topup_24h:
+            return self.max_topup_24h[network]
+        cap = self.topup_cap(network)
+        return cap * LEGACY_BUDGET_MULTIPLE if cap >= 0 else -1
 
     def withdrawal_caps(self, asset: str) -> tuple[int, int] | None:
         return self.caps.get(asset)

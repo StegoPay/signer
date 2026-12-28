@@ -169,3 +169,70 @@ def test_seed_storage(tmp_path):
         store.save_seed(d, MN, None)
     assert oct(os.stat(os.path.join(d, store.SEED_FILE)).st_mode)[-3:] == "600"
     assert MN.split()[0] not in open(os.path.join(d, store.SEED_FILE)).read()
+
+
+# ---------------------------------------------------------------- daily fee / top-up budgets, zero transfers
+def test_zero_amount_transfers_refused(env, wallet):
+    p, j = env
+    job = sweep_job(1, wallet)
+    job["payload"]["tx"]["amount"] = "0"
+    r = core.handle(job, wallet, p, j)
+    assert r["status"] == "refused" and "zero" in r["reason"]
+    r = core.handle(topup_job(2, wallet, amount=0), wallet, p, j)
+    assert r["status"] == "refused" and "zero" in r["reason"]
+
+
+def test_daily_network_fee_budget(tmp_path, wallet):
+    nbase._REGISTRY.clear()
+    nbase.register(FakeNetworkSigner())
+    p = Policy(policy_dict(max_fee_per_24h={"ethereum": "250"}))
+    j = store.Journal(str(tmp_path / "j.db"))
+    assert core.handle(sweep_job(1, wallet, fee=100), wallet, p, j)["status"] == "signed"
+    assert core.handle(sweep_job(2, wallet, fee=100), wallet, p, j)["status"] == "signed"
+    r = core.handle(sweep_job(3, wallet, fee=100), wallet, p, j)  # 300 > 250
+    assert r["status"] == "refused" and "max_fee_per_24h" in r["reason"]
+    # withdrawals pay fees from the same budget
+    r = core.handle(wjob(4, wallet, fee=100), wallet, p, j)
+    assert r["status"] == "refused" and "max_fee_per_24h" in r["reason"]
+    assert j.spent_24h("fee:ethereum") == 200  # refusals spend nothing
+    # a fee paid more than 24 h ago no longer counts
+    import time
+    j.db.execute("UPDATE spends SET at=? WHERE asset='fee:ethereum'", (time.time() - 90000,))
+    assert core.handle(sweep_job(5, wallet, fee=100), wallet, p, j)["status"] == "signed"
+
+
+def test_daily_gas_topup_budget(tmp_path, wallet):
+    nbase._REGISTRY.clear()
+    nbase.register(FakeNetworkSigner())
+    p = Policy(policy_dict(gas_topup={"max_amount": {"ethereum": "2000"}, "max_per_24h": {"ethereum": "2500"}}))
+    j = store.Journal(str(tmp_path / "j.db"))
+    assert core.handle(topup_job(1, wallet, amount=1000), wallet, p, j)["status"] == "signed"
+    assert core.handle(topup_job(2, wallet, amount=1000, idx=5, to_idx=5), wallet, p, j)["status"] == "signed"
+    r = core.handle(topup_job(3, wallet, amount=1000, idx=6, to_idx=6), wallet, p, j)
+    assert r["status"] == "refused" and "gas_topup.max_per_24h" in r["reason"]
+
+
+def test_old_policy_files_get_a_bounded_fallback_budget():
+    p = Policy(policy_dict())  # no max_fee_per_24h / gas_topup.max_per_24h
+    assert p.fee_budget("ethereum") == 500 * 200
+    assert p.topup_budget("ethereum") == 2000 * 200
+    assert p.fee_budget("solana") == -1  # no fee cap at all: still refused outright
+    p = Policy(policy_dict(max_fee_per_24h={"ethereum": "777"}))
+    assert p.fee_budget("ethereum") == 777
+
+
+@pytest.mark.parametrize("over", [dict(max_fee_per_24h={"mars": "1"}),
+                                  dict(gas_topup={"max_amount": {}, "max_per_24h": {"mars": "1"}}),
+                                  dict(max_fee_per_24h={"ethereum": "-1"})])
+def test_budget_policy_validation(over):
+    with pytest.raises(PolicyError):
+        Policy(policy_dict(**over))
+
+
+def test_default_policy_sets_daily_budgets_for_every_capped_network():
+    from signer import default_policy
+    p = Policy(yaml.safe_load(default_policy.TEMPLATE.format(secret="s" * 40)))
+    assert set(p.max_fee_24h) == set(p.max_fee)
+    assert set(p.max_topup_24h) == set(p.max_topup)
+    for n in p.max_fee:
+        assert p.max_fee_24h[n] >= 10 * p.max_fee[n]  # room for ordinary daily traffic

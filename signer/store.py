@@ -84,19 +84,20 @@ class Journal:
         rows = self.db.execute("SELECT amount FROM spends WHERE asset=? AND at>=?", (asset, since)).fetchall()
         return sum(int(r[0]) for r in rows)
 
-    def record(self, job_id: int, result: dict, wkey: str | None = None, spend: tuple[str, int] | None = None,
-               now: float | None = None) -> None:
-        """One SQLite transaction: result + withdrawal claim + spend."""
+    def record(self, job_id: int, result: dict, wkey: str | None = None,
+               spend: tuple[str, int] | list[tuple[str, int]] | None = None, now: float | None = None) -> None:
+        """One SQLite transaction: result + withdrawal claim + spends (withdrawn amount, fee, gas top-up)."""
         t = now or time.time()
+        spends = [spend] if isinstance(spend, tuple) else list(spend or [])
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.db.execute("INSERT INTO jobs (job_id, result, at) VALUES (?,?,?)", (job_id, json.dumps(result), t))
             if wkey:
                 self.db.execute("INSERT INTO withdrawals (wkey, job_id, txid, at) VALUES (?,?,?,?)",
                                 (wkey, job_id, (result.get("signed") or {}).get("txid"), t))
-            if spend:
+            for key, amount in spends:
                 self.db.execute("INSERT INTO spends (asset, amount, at, job_id) VALUES (?,?,?,?)",
-                                (spend[0], str(spend[1]), t, job_id))
+                                (key, str(amount), t, job_id))
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")

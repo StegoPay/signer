@@ -46,6 +46,21 @@ max_fee:
   solana:   "3000000"             # 0.003 SOL
   xrpl:     "100000"              # 0.1 XRP
 
+# Total network fees this signer will pay per network in any rolling 24 hours (each transaction counts at
+# the most it could cost). Raise these if a busy day gets refused.
+max_fee_per_24h:
+  bitcoin:  "2000000"               # 0.02 BTC
+  litecoin: "10000000"              # 0.1 LTC
+  dogecoin: "20000000000"           # 200 DOGE
+  ethereum: "300000000000000000"    # 0.3 ETH
+  base:     "20000000000000000"     # 0.02 ETH
+  arbitrum: "20000000000000000"     # 0.02 ETH
+  bsc:      "100000000000000000"    # 0.1 BNB
+  polygon:  "50000000000000000000"  # 50 POL
+  tron:     "5000000000"            # 5,000 TRX
+  solana:   "300000000"             # 0.3 SOL
+  xrpl:     "10000000"              # 10 XRP
+
 # Gas sent to a deposit address before a token sweep (only to addresses this signer derives).
 gas_topup:
   max_amount:
@@ -55,6 +70,13 @@ gas_topup:
     bsc:      "2000000000000000"    # 0.002 BNB
     polygon:  "1000000000000000000" # 1 POL
     tron:     "35000000"            # 35 TRX
+  max_per_24h:                      # total top-ups per rolling 24 hours
+    ethereum: "250000000000000000"  # 0.25 ETH
+    base:     "25000000000000000"   # 0.025 ETH
+    arbitrum: "25000000000000000"   # 0.025 ETH
+    bsc:      "100000000000000000"  # 0.1 BNB
+    polygon:  "50000000000000000000" # 50 POL
+    tron:     "3500000000"          # 3,500 TRX
 
 # Treasury transfers go ONLY to these addresses. Add your cold wallets, e.g.
 #   ethereum: ["0x..."]

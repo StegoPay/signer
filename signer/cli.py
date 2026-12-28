@@ -164,7 +164,7 @@ def cmd_setup(argv: list[str]) -> int:
 def cmd_run() -> int:
     from signer import networks  # noqa: F401  registers network signers
     from signer.client import Signer
-    from signer.policy import Policy
+    from signer.policy import LEGACY_BUDGET_MULTIPLE, Policy
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     d = _data_dir()
     url, token = _engine_config(d)
@@ -172,6 +172,11 @@ def cmd_run() -> int:
         print("not set up: run `signer setup <token>` (or set CDP_ENGINE_URL and CDP_SIGNER_TOKEN)", file=sys.stderr)
         return 1
     policy = Policy.load(os.environ.get("CDP_POLICY_FILE", os.path.join(d, "policy.yaml")))
+    unset = sorted(n for n in policy.max_fee if n not in policy.max_fee_24h)
+    if unset:
+        logging.warning("policy.yaml has no max_fee_per_24h for %s: using %dx max_fee per 24 h. Set your own limits "
+                        "(see the template in the signer README) and restart.", ", ".join(unset),
+                        LEGACY_BUDGET_MULTIPLE)
     wallet = Wallet(store.load_seed(d, _seed_key()))
     Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE))).run_forever()
     return 0
