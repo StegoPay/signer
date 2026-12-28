@@ -1,0 +1,171 @@
+import os
+
+import pytest
+import yaml
+
+from stego_core import auth
+from stego_core.keys import Wallet
+from signer import core, store
+from signer.networks import base as nbase
+from signer.policy import Policy, PolicyError
+from tests.fakesigner import FakeNetworkSigner
+
+MN = "abandon " * 11 + "about"
+SECRET = "x" * 40
+DEST = "0x000000000000000000000000000000000000dEaD"
+COLD = "0x00000000000000000000000000000000000C01d0"
+
+
+@pytest.fixture(scope="module")
+def wallet():
+    return Wallet(MN)
+
+
+def policy_dict(**over):
+    d = {"version": 1, "withdrawal_auth_secret": SECRET, "allowed_assets": ["USDT-ETH", "ETH"],
+         "withdrawals": {"USDT-ETH": {"max_per_withdrawal": "1000", "max_per_24h": "2500"}},
+         "sweeps": {"max_fee": {"ethereum": "500"}}, "gas_topup": {"max_amount": {"ethereum": "2000"}},
+         "cold_addresses": {"ethereum": [COLD]}}
+    d.update(over)
+    return d
+
+
+@pytest.fixture
+def env(tmp_path, wallet):
+    nbase._REGISTRY.clear()
+    nbase.register(FakeNetworkSigner())
+    return Policy(policy_dict()), store.Journal(str(tmp_path / "j.db"))
+
+
+def wjob(job_id, wallet, wid="w1", amount=500, to=DEST, tx_amount=None, tx_to=None, kind="withdrawal",
+         secret=SECRET, fee=100, asset="USDT-ETH"):
+    w = {"kind": kind, "withdrawal_id": wid, "asset": asset, "to": to, "destination_tag": None,
+         "amount": str(amount), "authorization": auth.withdrawal_authorization(secret, wid, asset, to, None, str(amount))}
+    tx = {"op": "withdraw", "from": wallet.hot_key("evm").address, "to": tx_to or to,
+          "amount": str(tx_amount if tx_amount is not None else amount), "fee": fee, "asset": asset}
+    return {"job_id": job_id, "kind": "withdrawal", "network": "ethereum", "payload": {"tx": tx, "withdrawal": w}}
+
+
+def test_withdrawal_signed(env, wallet):
+    p, j = env
+    r = core.handle(wjob(1, wallet), wallet, p, j)
+    assert r["status"] == "signed"
+
+
+@pytest.mark.parametrize("kw,why", [
+    (dict(secret="y" * 40), "authorization"),
+    (dict(tx_amount=900), "does not match"),
+    (dict(tx_to="0x" + "2" * 40), "does not match"),
+    (dict(amount=1001), "max_per_withdrawal"),
+    (dict(fee=501), "fee"),
+    (dict(asset="ETH"), "no withdrawal caps"),
+])
+def test_withdrawal_refusals(env, wallet, kw, why):
+    p, j = env
+    r = core.handle(wjob(1, wallet, **kw), wallet, p, j)
+    assert r["status"] == "refused" and why in r["reason"]
+
+
+def test_daily_cap(env, wallet):
+    p, j = env
+    assert core.handle(wjob(1, wallet, "a", 1000), wallet, p, j)["status"] == "signed"
+    assert core.handle(wjob(2, wallet, "b", 1000), wallet, p, j)["status"] == "signed"
+    r = core.handle(wjob(3, wallet, "c", 600), wallet, p, j)
+    assert r["status"] == "refused" and "max_per_24h" in r["reason"]
+
+
+def test_same_job_returns_same_result_and_second_job_refused(env, wallet):
+    p, j = env
+    a = core.handle(wjob(1, wallet), wallet, p, j)
+    assert core.handle(wjob(1, wallet), wallet, p, j) == a
+    r = core.handle(wjob(2, wallet), wallet, p, j)
+    assert r["status"] == "refused" and "already signed" in r["reason"]
+    assert j.spent_24h("USDT-ETH") == 500
+
+
+def test_refusal_is_cached(env, wallet):
+    p, j = env
+    core.handle(wjob(1, wallet, amount=5000), wallet, p, j)
+    assert core.handle(wjob(1, wallet, amount=10), wallet, p, j)["status"] == "refused"
+
+
+def test_treasury_only_to_cold(env, wallet):
+    p, j = env
+    r = core.handle(wjob(1, wallet, kind="treasury", amount=10**9), wallet, p, j)
+    assert r["status"] == "refused" and "cold_addresses" in r["reason"]
+    r = core.handle(wjob(2, wallet, kind="treasury", amount=10**9, to=COLD.lower()), wallet, p, j)
+    assert r["status"] == "signed"  # uncapped, case-insensitive for EVM
+
+
+def test_withdrawal_from_deposit_key_refused(env, wallet):
+    p, j = env
+    job = wjob(1, wallet)
+    job["payload"]["tx"]["from"] = wallet.deposit_key("evm", 3).address
+    assert "hot wallet only" in core.handle(job, wallet, p, j)["reason"]
+
+
+def sweep_job(job_id, wallet, to=None, frm_idx=0, fee=100):
+    return {"job_id": job_id, "kind": "sweep", "network": "ethereum", "payload": {
+        "tx": {"op": "sweep", "from": wallet.deposit_key("evm", frm_idx).address,
+               "to": to or wallet.hot_key("evm").address, "amount": "5", "fee": fee},
+        "sweep": {"asset": "USDT-ETH", "amount": "5"}}}
+
+
+def test_sweep_rules(env, wallet):
+    p, j = env
+    assert core.handle(sweep_job(1, wallet), wallet, p, j)["status"] == "signed"
+    r = core.handle(sweep_job(2, wallet, to=DEST), wallet, p, j)
+    assert r["status"] == "refused" and "not your hot wallet" in r["reason"]
+    job = sweep_job(3, wallet)
+    job["payload"]["tx"]["from"] = wallet.hot_key("evm").address
+    assert "not a deposit key" in core.handle(job, wallet, p, j)["reason"]
+
+
+def topup_job(job_id, wallet, idx=4, to_idx=4, amount=1000):
+    return {"job_id": job_id, "kind": "gas_topup", "network": "ethereum", "payload": {
+        "tx": {"op": "gas", "from": wallet.hot_key("evm").address, "to": wallet.deposit_key("evm", to_idx).address,
+               "amount": str(amount)},
+        "gas_topup": {"address_index": idx, "amount": str(amount)}}}
+
+
+def test_topup_rules(env, wallet):
+    p, j = env
+    assert core.handle(topup_job(1, wallet), wallet, p, j)["status"] == "signed"
+    assert "not your deposit address" in core.handle(topup_job(2, wallet, idx=4, to_idx=5), wallet, p, j)["reason"]
+    assert "over policy max" in core.handle(topup_job(3, wallet, amount=2001), wallet, p, j)["reason"]
+
+
+def test_address_pool(env, wallet):
+    p, j = env
+    r = core.handle({"job_id": 9, "kind": "address_pool", "network": "solana",
+                     "payload": {"family": "solana", "start": 5, "count": 3}}, wallet, p, j)
+    assert [a["address"] for a in r["signed"]["addresses"]] == [wallet.deposit_key("solana", i).address for i in (5, 6, 7)]
+    r = core.handle({"job_id": 10, "kind": "address_pool", "network": "solana",
+                     "payload": {"family": "solana", "start": 0, "count": 100000}}, wallet, p, j)
+    assert r["status"] == "refused"
+
+
+def test_unsupported_network_refused(env, wallet):
+    p, j = env
+    job = wjob(1, wallet)
+    job["network"] = "bitcoin"
+    assert core.handle(job, wallet, p, j)["status"] == "refused"
+
+
+@pytest.mark.parametrize("over", [dict(version=2), dict(withdrawal_auth_secret="short"),
+                                  dict(allowed_assets=["NOPE"]), dict(cold_addresses={"mars": []})])
+def test_policy_validation(over):
+    with pytest.raises(PolicyError):
+        Policy(policy_dict(**over))
+
+
+def test_seed_storage(tmp_path):
+    d = str(tmp_path)
+    store.save_seed(d, MN, "k" * 20)
+    assert store.load_seed(d, "k" * 20) == MN
+    with pytest.raises(ValueError):
+        store.load_seed(d, "wrong")
+    with pytest.raises(FileExistsError):
+        store.save_seed(d, MN, None)
+    assert oct(os.stat(os.path.join(d, store.SEED_FILE)).st_mode)[-3:] == "600"
+    assert MN.split()[0] not in open(os.path.join(d, store.SEED_FILE)).read()

@@ -1,0 +1,103 @@
+"""Signer storage in the data volume: the seed (optionally encrypted) and a journal.
+
+The journal is written BEFORE a signed result leaves the process, so a retried job gets the
+same signed bytes back and a withdrawal can never get two different signatures.
+"""
+
+import base64
+import json
+import os
+import sqlite3
+import time
+
+SEED_FILE = "seed.json"
+JOURNAL_FILE = "journal.db"
+
+
+# ---------------------------------------------------------------- seed
+def _kdf(passphrase: str, salt: bytes) -> bytes:
+    from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+    return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(passphrase.encode())
+
+
+def save_seed(data_dir: str, mnemonic: str, seed_key: str | None) -> str:
+    path = os.path.join(data_dir, SEED_FILE)
+    if os.path.exists(path):
+        raise FileExistsError(f"{path} already exists; refusing to overwrite a seed")
+    if seed_key:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        salt, nonce = os.urandom(16), os.urandom(12)
+        ct = AESGCM(_kdf(seed_key, salt)).encrypt(nonce, mnemonic.encode(), b"cdp-seed-v1")
+        doc = {"v": 1, "enc": "scrypt-aesgcm", "salt": base64.b64encode(salt).decode(),
+               "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
+    else:
+        doc = {"v": 1, "enc": "none", "mnemonic": mnemonic}
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(doc, f)
+    return path
+
+
+def load_seed(data_dir: str, seed_key: str | None) -> str:
+    path = os.path.join(data_dir, SEED_FILE)
+    with open(path) as f:
+        doc = json.load(f)
+    if doc.get("enc") == "none":
+        return doc["mnemonic"]
+    if doc.get("enc") != "scrypt-aesgcm":
+        raise ValueError("unknown seed file format")
+    if not seed_key:
+        raise ValueError("seed is encrypted: set CDP_SEED_KEY")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        return AESGCM(_kdf(seed_key, base64.b64decode(doc["salt"]))).decrypt(
+            base64.b64decode(doc["nonce"]), base64.b64decode(doc["ct"]), b"cdp-seed-v1").decode()
+    except Exception:
+        raise ValueError("wrong CDP_SEED_KEY") from None
+
+
+# ---------------------------------------------------------------- journal
+class Journal:
+    def __init__(self, path: str):
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS jobs (job_id INTEGER PRIMARY KEY, result TEXT NOT NULL, at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS withdrawals (wkey TEXT PRIMARY KEY, job_id INTEGER NOT NULL, txid TEXT,
+                                                    at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS spends (asset TEXT NOT NULL, amount TEXT NOT NULL, at REAL NOT NULL,
+                                               job_id INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_spends ON spends (asset, at);
+        """)
+
+    def cached(self, job_id: int) -> dict | None:
+        row = self.db.execute("SELECT result FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def withdrawal_job(self, wkey: str) -> int | None:
+        row = self.db.execute("SELECT job_id FROM withdrawals WHERE wkey=?", (wkey,)).fetchone()
+        return row[0] if row else None
+
+    def spent_24h(self, asset: str, now: float | None = None) -> int:
+        since = (now or time.time()) - 86400
+        rows = self.db.execute("SELECT amount FROM spends WHERE asset=? AND at>=?", (asset, since)).fetchall()
+        return sum(int(r[0]) for r in rows)
+
+    def record(self, job_id: int, result: dict, wkey: str | None = None, spend: tuple[str, int] | None = None,
+               now: float | None = None) -> None:
+        """One SQLite transaction: result + withdrawal claim + spend."""
+        t = now or time.time()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("INSERT INTO jobs (job_id, result, at) VALUES (?,?,?)", (job_id, json.dumps(result), t))
+            if wkey:
+                self.db.execute("INSERT INTO withdrawals (wkey, job_id, txid, at) VALUES (?,?,?,?)",
+                                (wkey, job_id, (result.get("signed") or {}).get("txid"), t))
+            if spend:
+                self.db.execute("INSERT INTO spends (asset, amount, at, job_id) VALUES (?,?,?,?)",
+                                (spend[0], str(spend[1]), t, job_id))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise

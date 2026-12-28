@@ -1,0 +1,11 @@
+httpx
+pyyaml
+cryptography
+bip_utils
+embit
+eth-account
+rlp
+solders
+xrpl-py
+tronpy
+base58

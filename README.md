@@ -1,0 +1,64 @@
+# StegoPay signer
+
+The part of StegoPay that **you** run. It holds your keys on your own server and signs only what your
+policy allows. StegoPay's hosted API watches the chains, builds transactions and sends webhooks, but it
+has no keys: it can't move, hold or freeze your money. This code is open so you can check that.
+
+## How it works
+
+```
+your server                                  StegoPay API (hosted)
+┌──────────────────────────┐   outbound    ┌───────────────────────────┐
+│ signer                   │ ───HTTPS────▶ │ detects deposits, builds  │
+│  • seed (never leaves)   │ ◀── jobs ──── │ sweeps & withdrawals,     │
+│  • policy.yaml (limits)  │ ── signed ──▶ │ broadcasts, webhooks      │
+└──────────────────────────┘               └───────────────────────────┘
+```
+
+- **Keys are made here**, by `signer setup`, and never sent anywhere. The API only gets public keys (xpubs
+  and hot-wallet addresses) so it can watch deposit addresses.
+- **Every job is checked, not trusted.** Before signing, the signer decodes the transaction itself and
+  checks it against `policy.yaml`: allowed assets, per-withdrawal and 24 h caps, maximum network fee, gas
+  top-ups only to its own addresses, treasury transfers only to your cold addresses.
+- **Withdrawals need your backend's signature** (HMAC with `withdrawal_auth_secret`), so even a fully
+  compromised API can't invent a payout.
+- **Outbound only.** No open ports; it polls the API for jobs.
+
+## Install
+
+From your StegoPay dashboard, **Get started → Go live** gives a one-line command for a server with Docker:
+
+```bash
+curl -fsSL <your StegoPay API URL>/install.sh | sh -s -- <setup token>
+```
+
+It pulls `ghcr.io/stegopay/signer`, runs `signer setup` (makes the keys, registers the public keys, writes
+`policy.yaml`, shows your 24-word recovery phrase **once**) and starts the signer under Docker. Read
+`install.sh` first if you like: it's short.
+
+Write the recovery phrase on paper. It's the only backup of your funds. Never paste it into a website,
+chat or AI agent.
+
+## Commands
+
+```
+signer setup <token>   make keys, register them, write policy.yaml + engine.json (first run)
+signer run             connect and sign jobs (the container's default)
+signer show            print public keys and addresses
+signer init | import   manual setup (generate or restore a seed) for custom deployments
+```
+
+Data lives in `/data` (mount a volume): `seed.json`, `policy.yaml`, `engine.json`, the signing journal.
+Set `CDP_SEED_KEY` to encrypt the seed at rest.
+
+## Develop
+
+```bash
+pip install -r requirements.txt pytest
+pytest -q
+```
+
+This repository is exported from StegoPay's main codebase, where end-to-end tests also check that the
+API's deposit addresses match the signer's keys. Issues and pull requests are welcome here.
+
+Apache-2.0 licensed. Security reports: see [SECURITY.md](SECURITY.md).

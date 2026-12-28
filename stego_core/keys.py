@@ -1,0 +1,140 @@
+"""Key derivation (docs/design.md "Keys and addresses").
+
+Engine side: derive deposit addresses from the account xpub the signer exported.
+Signer side: derive private keys from the seed.
+"""
+
+from dataclasses import dataclass
+
+from bip_utils import (Bip32Slip10Secp256k1, Bip39MnemonicGenerator, Bip39MnemonicValidator,
+                       Bip39SeedGenerator, Bip39WordsNum, Bip44, Bip44Changes, Bip44Coins, Bip44Levels, Bip84,
+                       Bip84Coins)
+
+HOT_ACCOUNT = 1
+SOL_HOT_ACCOUNT = 2147483646
+
+# family -> (bip class, coin enum, purpose path text)
+_SECP = {
+    "bitcoin": (Bip84, Bip84Coins.BITCOIN, "m/84'/0'"),
+    "litecoin": (Bip84, Bip84Coins.LITECOIN, "m/84'/2'"),
+    "dogecoin": (Bip44, Bip44Coins.DOGECOIN, "m/44'/3'"),
+    "evm": (Bip44, Bip44Coins.ETHEREUM, "m/44'/60'"),
+    "tron": (Bip44, Bip44Coins.TRON, "m/44'/195'"),
+    "xrpl": (Bip44, Bip44Coins.RIPPLE, "m/44'/144'"),
+}
+XPUB_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron")
+
+
+def new_mnemonic() -> str:
+    return str(Bip39MnemonicGenerator().FromWordsNumber(Bip39WordsNum.WORDS_NUM_24))
+
+
+def valid_mnemonic(m: str) -> bool:
+    try:
+        return Bip39MnemonicValidator().IsValid(m)
+    except Exception:
+        return False
+
+
+def deposit_path(family: str, index: int) -> str:
+    if family == "solana":
+        return f"m/44'/501'/{index}'/0'"
+    if family == "xrpl":
+        raise ValueError("xrpl uses the hot address with a destination tag")
+    return f"{_SECP[family][2]}/0'/0/{index}"
+
+
+def hot_path(family: str) -> str:
+    if family == "solana":
+        return f"m/44'/501'/{SOL_HOT_ACCOUNT}'/0'"
+    return f"{_SECP[family][2]}/{HOT_ACCOUNT}'/0/0"
+
+
+def _check_index(index: int) -> None:
+    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < 2**31:
+        raise ValueError("bad index")
+
+
+def address_from_xpub(family: str, xpub: str, index: int) -> str:
+    """Deposit address i from the account-level xpub (…/0')."""
+    _check_index(index)
+    cls, coin, _ = _SECP[family]
+    try:
+        acct = cls.FromExtendedKey(xpub, coin)
+    except Exception as e:  # bad encoding, wrong depth, wrong coin version bytes
+        raise ValueError(f"bad xpub for {family}: {e}") from None
+    if not acct.IsLevel(Bip44Levels.ACCOUNT):
+        raise ValueError("xpub must be the account-level key")
+    return acct.Change(Bip44Changes.CHAIN_EXT).AddressIndex(index).PublicKey().ToAddress()
+
+
+@dataclass(frozen=True)
+class KeyPair:
+    path: str
+    address: str
+    private_key: bytes  # raw 32 bytes (secp256k1) or ed25519 seed (solana)
+    public_key: bytes
+
+
+class Wallet:
+    """The merchant's seed. Lives only in the signer."""
+
+    def __init__(self, mnemonic: str, passphrase: str = ""):
+        if not valid_mnemonic(mnemonic):
+            raise ValueError("invalid recovery phrase")
+        self._seed = Bip39SeedGenerator(mnemonic).Generate(passphrase)
+
+    def _secp_account(self, family: str, account: int):
+        cls, coin, _ = _SECP[family]
+        return cls.FromSeed(self._seed, coin).Purpose().Coin().Account(account)
+
+    def _sol(self, account: int):
+        return (Bip44.FromSeed(self._seed, Bip44Coins.SOLANA).Purpose().Coin()
+                .Account(account).Change(Bip44Changes.CHAIN_EXT))
+
+    @staticmethod
+    def _pair(path: str, node) -> KeyPair:
+        return KeyPair(path, node.PublicKey().ToAddress(), node.PrivateKey().Raw().ToBytes(),
+                       node.PublicKey().RawCompressed().ToBytes())
+
+    def account_xpub(self, family: str) -> str:
+        return self._secp_account(family, 0).PublicKey().ToExtended()
+
+    def deposit_key(self, family: str, index: int) -> KeyPair:
+        _check_index(index)
+        if family == "solana":
+            return self._pair(deposit_path(family, index), self._sol(index))
+        node = self._secp_account(family, 0).Change(Bip44Changes.CHAIN_EXT).AddressIndex(index)
+        return self._pair(deposit_path(family, index), node)
+
+    def hot_key(self, family: str) -> KeyPair:
+        if family == "solana":
+            return self._pair(hot_path(family), self._sol(SOL_HOT_ACCOUNT))
+        node = self._secp_account(family, HOT_ACCOUNT).Change(Bip44Changes.CHAIN_EXT).AddressIndex(0)
+        return self._pair(hot_path(family), node)
+
+    def key_at(self, family: str, path: str) -> KeyPair:
+        """Private key for a path the engine named; only deposit/hot paths are allowed."""
+        if path == hot_path(family):
+            return self.hot_key(family)
+        prefix = deposit_path(family, 0)[:-1]
+        if family == "solana":
+            parts = path.split("/")
+            if len(parts) == 5 and parts[:3] == ["m", "44'", "501'"] and parts[4] == "0'" \
+                    and parts[3].endswith("'") and parts[3][:-1].isdigit():
+                return self.deposit_key(family, int(parts[3][:-1]))
+        elif path.startswith(prefix) and path[len(prefix):].isdigit():
+            return self.deposit_key(family, int(path[len(prefix):]))
+        raise ValueError(f"path {path!r} is not a deposit or hot path for {family}")
+
+    def export(self) -> dict:
+        """What the merchant sends us at registration (public data only)."""
+        return {
+            "xpubs": {f: self.account_xpub(f) for f in XPUB_FAMILIES},
+            "hot_addresses": {f: self.hot_key(f).address for f in
+                              ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl")},
+        }
+
+
+__all__ = ["Wallet", "KeyPair", "address_from_xpub", "deposit_path", "hot_path", "new_mnemonic",
+           "valid_mnemonic", "XPUB_FAMILIES", "Bip32Slip10Secp256k1"]

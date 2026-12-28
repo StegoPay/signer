@@ -1,0 +1,66 @@
+"""policy.yaml written by `signer setup`: every coin on, modest caps. Edit it and restart the signer."""
+
+TEMPLATE = """\
+# StegoPay signer policy. Anything not allowed here is refused. Edit, then restart the signer:
+#   docker restart stegopay-signer
+version: 1
+
+# Your backend signs each withdrawal request with this (STEGOPAY_WITHDRAWAL_SECRET). Keep it secret.
+withdrawal_auth_secret: "{secret}"
+
+allowed_assets: [BTC, LTC, DOGE, ETH, ETH-BASE, ETH-ARB, BNB, USDT-ETH, USDC-ETH, USDT-BSC, USDC-BSC,
+                 USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP]
+
+# Withdrawal caps, base units (comment = per withdrawal / per rolling 24 h). Start small; raise as you grow.
+withdrawals:
+  BTC:          {{ max_per_withdrawal: "2000000",               max_per_24h: "20000000" }}               # 0.02 / 0.2 BTC
+  LTC:          {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 10 / 100 LTC
+  DOGE:         {{ max_per_withdrawal: "1000000000000",         max_per_24h: "10000000000000" }}         # 10,000 / 100,000 DOGE
+  ETH:          {{ max_per_withdrawal: "500000000000000000",    max_per_24h: "5000000000000000000" }}    # 0.5 / 5 ETH
+  ETH-BASE:     {{ max_per_withdrawal: "500000000000000000",    max_per_24h: "5000000000000000000" }}    # 0.5 / 5 ETH
+  ETH-ARB:      {{ max_per_withdrawal: "500000000000000000",    max_per_24h: "5000000000000000000" }}    # 0.5 / 5 ETH
+  BNB:          {{ max_per_withdrawal: "2000000000000000000",   max_per_24h: "20000000000000000000" }}   # 2 / 20 BNB
+  USDT-ETH:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  USDC-ETH:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  USDT-BSC:     {{ max_per_withdrawal: "1000000000000000000000", max_per_24h: "10000000000000000000000" }} # 1,000 / 10,000 USDT (18 dp)
+  USDC-BSC:     {{ max_per_withdrawal: "1000000000000000000000", max_per_24h: "10000000000000000000000" }} # 1,000 / 10,000 USDC (18 dp)
+  USDT-POLYGON: {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  USDC-BASE:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  TRX:          {{ max_per_withdrawal: "5000000000",            max_per_24h: "50000000000" }}            # 5,000 / 50,000 TRX
+  USDT-TRON:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  SOL:          {{ max_per_withdrawal: "10000000000",           max_per_24h: "100000000000" }}           # 10 / 100 SOL
+  USDC-SOL:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  XRP:          {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 XRP
+
+# Highest network fee one transaction may pay, native base units. Missing network = all refused.
+max_fee:
+  bitcoin:  "20000"               # 0.0002 BTC
+  litecoin: "100000"              # 0.001 LTC
+  dogecoin: "200000000"           # 2 DOGE
+  ethereum: "3000000000000000"    # 0.003 ETH
+  base:     "200000000000000"     # 0.0002 ETH
+  arbitrum: "200000000000000"     # 0.0002 ETH
+  bsc:      "1000000000000000"    # 0.001 BNB
+  polygon:  "500000000000000000"  # 0.5 POL
+  tron:     "50000000"            # 50 TRX
+  solana:   "3000000"             # 0.003 SOL
+  xrpl:     "100000"              # 0.1 XRP
+
+# Gas sent to a deposit address before a token sweep (only to addresses this signer derives).
+gas_topup:
+  max_amount:
+    ethereum: "5000000000000000"    # 0.005 ETH
+    base:     "500000000000000"     # 0.0005 ETH
+    arbitrum: "500000000000000"     # 0.0005 ETH
+    bsc:      "2000000000000000"    # 0.002 BNB
+    polygon:  "1000000000000000000" # 1 POL
+    tron:     "35000000"            # 35 TRX
+
+# Treasury transfers go ONLY to these addresses. Add your cold wallets, e.g.
+#   ethereum: ["0x..."]
+cold_addresses: {{}}
+"""
+
+
+def render(secret: str) -> str:
+    return TEMPLATE.format(secret=secret)
