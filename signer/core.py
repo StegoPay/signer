@@ -11,6 +11,8 @@ from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
 MAX_POOL_BATCH = 1000
+BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin")   # one transaction can pay several people
+MAX_WITHDRAWAL_BATCH = 100
 
 
 def _same_address(network: str, a: str, b: str) -> bool:
@@ -46,6 +48,46 @@ def handle(job: dict, wallet: Wallet, policy: Policy, journal: Journal) -> dict:
         result, wkey, spend = {"status": "refused", "reason": f"signer error: {type(e).__name__}: {e}"[:400]}, None, None
     journal.record(job_id, result, wkey, spend)
     return result
+
+
+def _check_authorised(network: str, w: dict, o, policy: Policy) -> tuple[str, int]:
+    """The merchant's backend signed exactly this payout, and the transaction's output `o` is exactly it."""
+    asset_id = w.get("asset")
+    if asset_id not in ASSETS or ASSETS[asset_id].network != network:
+        raise Refuse("asset does not belong to this network")
+    if not policy.asset_allowed(asset_id):
+        raise Refuse(f"{asset_id} is not in allowed_assets")
+    tag = w.get("destination_tag")
+    amount = int(str(w.get("amount")))
+    if amount <= 0:
+        raise Refuse("withdrawal of zero; refusing")
+    if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""),
+                                                w.get("withdrawal_id"), asset_id, w.get("to"), tag, str(amount)):
+        raise Refuse("authorization does not match (not signed by your backend)")
+    if not _same_address(network, o.to, w["to"]) or o.asset != asset_id or o.amount != amount:
+        raise Refuse("transaction does not match the authorised recipient / asset / amount")
+    if (o.destination_tag is None) != (tag is None) or (tag is not None and int(tag) != o.destination_tag):
+        raise Refuse("destination tag does not match")
+    return asset_id, amount
+
+
+def _check_caps(asset_id: str, amount: int, new_total: int, policy: Policy, journal: Journal) -> None:
+    """new_total: what this job adds to the day's total so far."""
+    caps = policy.withdrawal_caps(asset_id)
+    if not caps:
+        raise Refuse(f"no withdrawal caps for {asset_id} in policy.yaml")
+    per, daily = caps
+    if amount > per:
+        raise Refuse(f"amount over max_per_withdrawal ({per})")
+    if journal.spent_24h(asset_id) + new_total > daily:
+        raise Refuse(f"over max_per_24h ({daily}) for {asset_id}")
+
+
+def _check_unsigned(wkey: str, w: dict, journal: Journal) -> None:
+    prior = journal.withdrawal_job(wkey)
+    if prior is not None:
+        raise Refuse(f"already signed {wkey.split(':')[0]} {w['withdrawal_id']} in job {prior}; "
+                     "refusing a second signature")
 
 
 def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
@@ -127,44 +169,45 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
             raise Refuse("bad withdrawal kind")
         if insp.signing_paths != [hp]:
             raise Refuse("withdrawal must be signed by the hot wallet only")
-        asset_id = w.get("asset")
-        if asset_id not in ASSETS or ASSETS[asset_id].network != network:
-            raise Refuse("asset does not belong to this network")
-        if not policy.asset_allowed(asset_id):
-            raise Refuse(f"{asset_id} is not in allowed_assets")
-        tag = w.get("destination_tag")
-        amount = int(str(w.get("amount")))
-        if amount <= 0:
-            raise Refuse("withdrawal of zero; refusing")
-        if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""),
-                                                    w.get("withdrawal_id"), asset_id, w.get("to"), tag, str(amount)):
-            raise Refuse("authorization does not match (not signed by your backend)")
-        # what the tx actually does must be exactly what was authorised
         outgoing = [t for t in insp.transfers if not _same_address(network, t.to, hot)]
         if len(outgoing) != 1:
             raise Refuse(f"withdrawal pays {len(outgoing)} outside addresses; expected exactly 1")
         o = outgoing[0]
-        if not _same_address(network, o.to, w["to"]) or o.asset != asset_id or o.amount != amount:
-            raise Refuse("transaction does not match the authorised recipient / asset / amount")
-        if (o.destination_tag is None) != (tag is None) or (tag is not None and int(tag) != o.destination_tag):
-            raise Refuse("destination tag does not match")
+        asset_id, amount = _check_authorised(network, w, o, policy)
         if wk == "treasury":
             if not policy.is_cold(network, o.to):
                 raise Refuse(f"{o.to} is not in cold_addresses for {network}")
         else:
-            caps = policy.withdrawal_caps(asset_id)
-            if not caps:
-                raise Refuse(f"no withdrawal caps for {asset_id} in policy.yaml")
-            per, daily = caps
-            if amount > per:
-                raise Refuse(f"amount over max_per_withdrawal ({per})")
-            if journal.spent_24h(asset_id) + amount > daily:
-                raise Refuse(f"over max_per_24h ({daily}) for {asset_id}")
+            _check_caps(asset_id, amount, amount, policy, journal)
             spends.append((asset_id, amount))
         wkey = f"{wk}:{w['withdrawal_id']}"
-        prior = journal.withdrawal_job(wkey)
-        if prior is not None:
-            raise Refuse(f"already signed {wk} {w['withdrawal_id']} in job {prior}; refusing a second signature")
+        _check_unsigned(wkey, w, journal)
+
+    elif kind == "withdrawal_batch":
+        # Several withdrawals paid by one transaction. Every one must pass on its own, and nothing else may be paid.
+        items = payload.get("withdrawals")
+        if family not in BATCH_FAMILIES:
+            raise Refuse(f"withdrawals on {network} are signed one by one")
+        if not isinstance(items, list) or not 2 <= len(items) <= MAX_WITHDRAWAL_BATCH:
+            raise Refuse(f"a batch pays 2 to {MAX_WITHDRAWAL_BATCH} withdrawals")
+        if insp.signing_paths != [hp]:
+            raise Refuse("withdrawals must be signed by the hot wallet only")
+        outgoing = [t for t in insp.transfers if not _same_address(network, t.to, hot)]
+        if len(outgoing) != len(items):
+            raise Refuse(f"batch pays {len(outgoing)} outside addresses for {len(items)} withdrawals")
+        wkey, totals = [], {}
+        for w, o in zip(items, outgoing):
+            if w.get("kind", "withdrawal") != "withdrawal":
+                raise Refuse("only withdrawals can share a transaction")
+            asset_id, amount = _check_authorised(network, w, o, policy)
+            totals[asset_id] = totals.get(asset_id, 0) + amount
+            _check_caps(asset_id, amount, totals[asset_id], policy, journal)
+            key = f"withdrawal:{w['withdrawal_id']}"
+            if key in wkey:
+                raise Refuse(f"withdrawal {w['withdrawal_id']} is in the batch twice")
+            _check_unsigned(key, w, journal)
+            wkey.append(key)
+        spends.extend(totals.items())
     else:
         raise Refuse(f"unknown job kind {kind}")
 

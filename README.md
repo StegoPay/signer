@@ -22,6 +22,8 @@ your server                                  StegoPay API (hosted)
   top-ups only to its own addresses, treasury transfers only to your cold addresses.
 - **Withdrawals need your backend's signature** (HMAC with `withdrawal_auth_secret`), so even a fully
   compromised API can't invent a payout.
+- **Several Bitcoin, Litecoin or Dogecoin withdrawals can share one transaction** (since 1.1). Each one is checked on its
+  own as above, in order, against the transaction's real outputs. If one fails, nothing is signed.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install
@@ -38,6 +40,18 @@ It pulls `ghcr.io/stegopay/signer`, runs `signer setup` (makes the keys, registe
 
 Write the recovery phrase on paper. It's the only backup of your funds. Never paste it into a website,
 chat or AI agent.
+
+### Update
+
+Your keys, limits and history are in the data folder, so updating only replaces the container:
+
+```bash
+docker pull ghcr.io/stegopay/signer:1
+docker rm -f stegopay-signer
+docker run -d --name stegopay-signer --restart unless-stopped -v ~/stegopay-signer/data:/data ghcr.io/stegopay/signer:1 run
+```
+
+If you set `CDP_SEED_KEY` or other variables on the old container, pass them again. Never run `setup` to update.
 
 ## Commands
 

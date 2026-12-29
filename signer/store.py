@@ -84,17 +84,17 @@ class Journal:
         rows = self.db.execute("SELECT amount FROM spends WHERE asset=? AND at>=?", (asset, since)).fetchall()
         return sum(int(r[0]) for r in rows)
 
-    def record(self, job_id: int, result: dict, wkey: str | None = None,
+    def record(self, job_id: int, result: dict, wkey: str | list[str] | None = None,
                spend: tuple[str, int] | list[tuple[str, int]] | None = None, now: float | None = None) -> None:
-        """One SQLite transaction: result + withdrawal claim + spends (withdrawn amount, fee, gas top-up)."""
+        """One SQLite transaction: result + withdrawal claims (several for a batch) + spends (withdrawn amount, fee, gas top-up)."""
         t = now or time.time()
         spends = [spend] if isinstance(spend, tuple) else list(spend or [])
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.db.execute("INSERT INTO jobs (job_id, result, at) VALUES (?,?,?)", (job_id, json.dumps(result), t))
-            if wkey:
+            for k in [wkey] if isinstance(wkey, str) else wkey or []:
                 self.db.execute("INSERT INTO withdrawals (wkey, job_id, txid, at) VALUES (?,?,?,?)",
-                                (wkey, job_id, (result.get("signed") or {}).get("txid"), t))
+                                (k, job_id, (result.get("signed") or {}).get("txid"), t))
             for key, amount in spends:
                 self.db.execute("INSERT INTO spends (asset, amount, at, job_id) VALUES (?,?,?,?)",
                                 (key, str(amount), t, job_id))
