@@ -4,6 +4,8 @@ from embit import base58, bech32
 from embit.script import Script
 from embit.transaction import Transaction
 
+from stego_core import zcash
+
 # ------------------------------------------------------------------ network parameters
 PARAMS = {
     "bitcoin": {"p2pkh": b"\x00", "p2sh": b"\x05", "bech32": "bc", "segwit": True, "dust": 546,
@@ -13,11 +15,21 @@ PARAMS = {
     # Dogecoin Core 1.14.6+: 0.01 DOGE/kB recommended relay fee (= 1000 sat/byte), 0.01 DOGE dust
     "dogecoin": {"p2pkh": b"\x1e", "p2sh": b"\x16", "bech32": None, "segwit": False, "dust": 1_000_000,
                  "min_rate": 1000.0, "max_rate": 20_000.0, "max_fee": 200_000_000, "asset": "DOGE"},
+    # Dash Core: 1 duff/byte relay fee (insight.dash.org relayfee 0.00001 DASH/kB, checked 2026-12-30), no segwit
+    "dash": {"p2pkh": b"\x4c", "p2sh": b"\x10", "bech32": None, "segwit": False, "dust": 1_000,
+             "min_rate": 1.0, "max_rate": 50.0, "max_fee": 100_000, "asset": "DASH"},
+    # Zcash transparent (stego_core/zcash.py): fees are ZIP 317 conventional fees, so the "rate" here is a
+    # multiple of the conventional fee, not sat/vB. Addresses: t1 / t3, and tex (ZIP 320) as a destination.
+    "zcash": {"p2pkh": None, "p2sh": None, "bech32": None, "segwit": False, "dust": 5_000,
+              "min_rate": 1.0, "max_rate": float(zcash.WEIGHT_RATIO_CAP), "max_fee": 100_000, "asset": "ZEC",
+              "zip317": True},
 }
 
 def script_for_address(network: str, address: str) -> Script:
     """Locking script for an address of this network. Raises ValueError if it isn't one."""
     p = PARAMS[network]
+    if network == "zcash":
+        return Script(zcash.script_for_address(address))
     if not isinstance(address, str) or not 20 <= len(address) <= 100:
         raise ValueError("bad address")
     hrp = p["bech32"]
@@ -49,6 +61,8 @@ def script_for_address(network: str, address: str) -> Script:
 
 def address_for_script(network: str, script: Script) -> str:
     p = PARAMS[network]
+    if network == "zcash":
+        return zcash.address_for_script(script.data)
     t = script.script_type()
     d = script.data
     if t == "p2pkh":

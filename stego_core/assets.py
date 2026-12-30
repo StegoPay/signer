@@ -7,7 +7,7 @@ on chain); run it after editing this file.
 from dataclasses import dataclass, field
 
 # Key families: every network in a family shares derivation paths and addresses.
-FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl")
+FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl", "dash", "zcash")
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,9 @@ class Network:
     chain_id: int | None = None
     native_asset: str = ""
     poa: bool = False  # EVM chains that need the POA extraData middleware
+    # False: a family added after launch. It goes live for an account once that account's signer sends
+    # its keys (engine/tenants.py _switch_on_family); an operator can also enable it (admin enable-network).
+    default_on: bool = True
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,8 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     Network("bitcoin", "bitcoin", "utxo", 2, native_asset="BTC"),
     Network("litecoin", "litecoin", "utxo", 4, native_asset="LTC"),
     Network("dogecoin", "dogecoin", "utxo", 20, native_asset="DOGE"),
+    Network("dash", "dash", "utxo", 2, native_asset="DASH", default_on=False),
+    Network("zcash", "zcash", "utxo", 10, native_asset="ZEC", default_on=False),
     Network("ethereum", "evm", "evm", 12, chain_id=1, native_asset="ETH"),
     Network("base", "evm", "evm", 20, chain_id=8453, native_asset="ETH-BASE"),
     Network("arbitrum", "evm", "evm", 20, chain_id=42161, native_asset="ETH-ARB"),
@@ -52,6 +57,8 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("BTC", "bitcoin", "BTC", 8),
     Asset("LTC", "litecoin", "LTC", 8),
     Asset("DOGE", "dogecoin", "DOGE", 8),
+    Asset("DASH", "dash", "DASH", 8),
+    Asset("ZEC", "zcash", "ZEC", 8),
     Asset("ETH", "ethereum", "ETH", 18),
     Asset("ETH-BASE", "base", "ETH", 18),
     Asset("ETH-ARB", "arbitrum", "ETH", 18),

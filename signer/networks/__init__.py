@@ -3,7 +3,7 @@
 import importlib
 import logging
 
-for _m in ("evm", "utxo", "tron", "solana", "xrpl"):
+for _m in ("evm", "utxo", "zcash", "tron", "solana", "xrpl"):
     try:
         importlib.import_module(f"signer.networks.{_m}")
     except ModuleNotFoundError as e:  # a network module not shipped in this build

@@ -11,7 +11,7 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
 
 

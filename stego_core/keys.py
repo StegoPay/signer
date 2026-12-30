@@ -18,11 +18,16 @@ _SECP = {
     "bitcoin": (Bip84, Bip84Coins.BITCOIN, "m/84'/0'"),
     "litecoin": (Bip84, Bip84Coins.LITECOIN, "m/84'/2'"),
     "dogecoin": (Bip44, Bip44Coins.DOGECOIN, "m/44'/3'"),
+    "dash": (Bip44, Bip44Coins.DASH, "m/44'/5'"),
+    "zcash": (Bip44, Bip44Coins.ZCASH, "m/44'/133'"),
     "evm": (Bip44, Bip44Coins.ETHEREUM, "m/44'/60'"),
     "tron": (Bip44, Bip44Coins.TRON, "m/44'/195'"),
     "xrpl": (Bip44, Bip44Coins.RIPPLE, "m/44'/144'"),
 }
 XPUB_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron")
+# Families added after launch. Signers that predate them don't send their keys, so they are never
+# required: an account gets them when a newer signer registers or says hello.
+OPTIONAL_FAMILIES = ("dash", "zcash")
 
 
 def new_mnemonic() -> str:
@@ -130,11 +135,12 @@ class Wallet:
     def export(self) -> dict:
         """What the merchant sends us at registration (public data only)."""
         return {
-            "xpubs": {f: self.account_xpub(f) for f in XPUB_FAMILIES},
+            "xpubs": {f: self.account_xpub(f) for f in XPUB_FAMILIES + OPTIONAL_FAMILIES},
             "hot_addresses": {f: self.hot_key(f).address for f in
-                              ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl")},
+                              ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl")
+                              + OPTIONAL_FAMILIES},
         }
 
 
 __all__ = ["Wallet", "KeyPair", "address_from_xpub", "deposit_path", "hot_path", "new_mnemonic",
-           "valid_mnemonic", "XPUB_FAMILIES", "Bip32Slip10Secp256k1"]
+           "valid_mnemonic", "XPUB_FAMILIES", "OPTIONAL_FAMILIES", "Bip32Slip10Secp256k1"]

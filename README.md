@@ -24,6 +24,8 @@ your server                                  StegoPay API (hosted)
   compromised API can't invent a payout.
 - **Several Bitcoin, Litecoin or Dogecoin withdrawals can share one transaction** (since 1.1). Each one is checked on its
   own as above, in order, against the transaction's real outputs. If one fails, nothing is signed.
+- **Dash and Zcash** (since 1.2; Zcash transparent t-addresses). An existing signer adds their public keys
+  when it next connects. To allow their withdrawals, add `DASH` and `ZEC` to `assets` in your `policy.yaml`.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install

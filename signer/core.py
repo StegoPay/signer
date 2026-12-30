@@ -2,7 +2,7 @@
 
 import logging
 
-from stego_core import auth
+from stego_core import auth, zcash
 from stego_core.assets import ASSETS, NETWORKS
 from stego_core.keys import Wallet, deposit_path, hot_path
 from signer.networks.base import Inspection, Refuse, signer_for
@@ -11,13 +11,18 @@ from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
 MAX_POOL_BATCH = 1000
-BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin")   # one transaction can pay several people
+BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "dash", "zcash")   # one transaction can pay several people
 MAX_WITHDRAWAL_BATCH = 100
 
 
 def _same_address(network: str, a: str, b: str) -> bool:
     if NETWORKS[network].family == "evm":
         return a.lower() == b.lower()
+    if network == "zcash":  # a tex address (ZIP 320) pays the same script as its t1 address
+        try:
+            return zcash.script_for_address(a) == zcash.script_for_address(b)
+        except ValueError:
+            return False
     return a == b
 
 

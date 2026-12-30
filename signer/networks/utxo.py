@@ -1,4 +1,4 @@
-"""Bitcoin / Litecoin / Dogecoin signing from PSBTs.
+"""Bitcoin / Litecoin / Dogecoin / Dash signing from PSBTs.
 
 The PSBT comes from the engine, which we don't trust. So for every input:
 - the full previous transaction (non_witness_utxo) must be present and hash to the prevout txid;
@@ -30,7 +30,7 @@ def _push(b: bytes) -> bytes:
 
 class UtxoSigner(NetworkSigner):
     family = "utxo"
-    networks = ("bitcoin", "litecoin", "dogecoin")
+    networks = ("bitcoin", "litecoin", "dogecoin", "dash")
 
     def _load(self, network: str, tx: dict, wallet: Wallet):
         try:
