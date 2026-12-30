@@ -21,27 +21,34 @@ def _field(name: str, value: str) -> str:
 
 
 def canonical_withdrawal(withdrawal_id: str, asset: str, to: str,
-                         destination_tag: str | int | None, amount: str | int) -> str:
+                         destination_tag: str | int | None, amount: str | int, max_fee: str | int | None = None) -> str:
+    """v1 without max_fee. v2 appends max_fee: the most network fee (base units) this payout may cost, so a
+    backend that charges its user a fixed fee can stop a payee from pushing the fee up (Lightning)."""
     amount = str(amount)
     tag = "" if destination_tag is None else str(destination_tag)
     if not _AMOUNT.match(amount) or amount == "0":
         raise ValueError("bad amount")
     if not _TAG.match(tag) or (tag and int(tag) > 0xFFFFFFFF):
         raise ValueError("bad destination_tag")
-    return "|".join(["v1", _field("withdrawal_id", withdrawal_id), _field("asset", asset),
-                     _field("to", to), tag, amount])
+    fields = [_field("withdrawal_id", withdrawal_id), _field("asset", asset), _field("to", to), tag, amount]
+    if max_fee is None:
+        return "|".join(["v1", *fields])
+    max_fee = str(max_fee)
+    if not _AMOUNT.match(max_fee):
+        raise ValueError("bad max_fee")
+    return "|".join(["v2", *fields, max_fee])
 
 
 def withdrawal_authorization(secret: str, withdrawal_id: str, asset: str, to: str,
-                             destination_tag, amount) -> str:
-    msg = canonical_withdrawal(withdrawal_id, asset, to, destination_tag, amount)
+                             destination_tag, amount, max_fee=None) -> str:
+    msg = canonical_withdrawal(withdrawal_id, asset, to, destination_tag, amount, max_fee)
     return hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
 
 
 def verify_withdrawal_authorization(secret: str, authorization: str, withdrawal_id: str,
-                                    asset: str, to: str, destination_tag, amount) -> bool:
+                                    asset: str, to: str, destination_tag, amount, max_fee=None) -> bool:
     try:
-        want = withdrawal_authorization(secret, withdrawal_id, asset, to, destination_tag, amount)
+        want = withdrawal_authorization(secret, withdrawal_id, asset, to, destination_tag, amount, max_fee)
     except ValueError:
         return False
     return isinstance(authorization, str) and hmac.compare_digest(want, authorization.lower())

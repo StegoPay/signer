@@ -66,6 +66,17 @@ def test_withdrawal_refusals(env, wallet, kw, why):
     assert r["status"] == "refused" and why in r["reason"]
 
 
+def test_max_fee_is_lightning_only(env, wallet):
+    """An on-chain job with max_fee (even a correctly signed v2 one) is refused: only Lightning enforces it."""
+    p, j = env
+    job = wjob(1, wallet)
+    w = job["payload"]["withdrawal"]
+    w["max_fee"] = "50"
+    w["authorization"] = auth.withdrawal_authorization(SECRET, "w1", "USDT-ETH", DEST, None, "500", "50")
+    r = core.handle(job, wallet, p, j)
+    assert r["status"] == "refused" and "only for Lightning" in r["reason"]
+
+
 def test_daily_cap(env, wallet):
     p, j = env
     assert core.handle(wjob(1, wallet, "a", 1000), wallet, p, j)["status"] == "signed"

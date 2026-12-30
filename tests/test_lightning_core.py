@@ -99,3 +99,21 @@ def test_lnurl_spec_vector():
     # LUD-01 example
     enc = ("LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS")
     assert ln.lnurl_decode(enc) == "https://service.com/api?q=3fc3645b439ce8e7f2553a69e5267081d96dcd340693afabe04be7b0ccd178df"
+
+
+# ------------------------------------------------------------------ v2 withdrawal authorization (max_fee)
+def test_v1_and_v2_messages():
+    from stego_core import auth
+    assert auth.canonical_withdrawal("w1", "BTC-LN", "bob@shop.com", None, "1000") == "v1|w1|BTC-LN|bob@shop.com||1000"
+    assert auth.canonical_withdrawal("w1", "BTC-LN", "bob@shop.com", None, "1000", "120") == \
+        "v1|w1|BTC-LN|bob@shop.com||1000".replace("v1", "v2") + "|120"
+    assert auth.canonical_withdrawal("w1", "BTC-LN", "x", None, "5", 0).endswith("|5|0")
+    for bad in ("-1", "1.0", "", "01", "1 "):
+        with pytest.raises(ValueError):
+            auth.canonical_withdrawal("w1", "BTC-LN", "x", None, "5", bad)
+    a1 = auth.withdrawal_authorization("s", "w1", "BTC-LN", "x", None, "5")
+    a2 = auth.withdrawal_authorization("s", "w1", "BTC-LN", "x", None, "5", "1")
+    assert a1 != a2
+    assert auth.verify_withdrawal_authorization("s", a2, "w1", "BTC-LN", "x", None, "5", "1")
+    assert not auth.verify_withdrawal_authorization("s", a2, "w1", "BTC-LN", "x", None, "5")
+    assert not auth.verify_withdrawal_authorization("s", a1, "w1", "BTC-LN", "x", None, "5", "1")

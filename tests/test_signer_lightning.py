@@ -94,9 +94,13 @@ def env(tmp_path):
     return Wallet(MN), store.Journal(str(tmp_path / "j.db")), FakeLN()
 
 
-def wjob(job_id, to, amount=1000, wid="w1", secret=SECRET, kind="withdrawal", asset="BTC-LN"):
+def wjob(job_id, to, amount=1000, wid="w1", secret=SECRET, kind="withdrawal", asset="BTC-LN", max_fee=None,
+         signed_max_fee="same"):
+    signed = max_fee if signed_max_fee == "same" else signed_max_fee
     w = {"kind": kind, "withdrawal_id": wid, "asset": asset, "to": to, "destination_tag": None, "amount": str(amount),
-         "authorization": auth.withdrawal_authorization(secret, wid, asset, to, None, str(amount))}
+         "authorization": auth.withdrawal_authorization(secret, wid, asset, to, None, str(amount), signed)}
+    if max_fee is not None:
+        w["max_fee"] = max_fee
     return {"job_id": job_id, "kind": "withdrawal", "network": "lightning", "payload": {"withdrawal": w}}
 
 
@@ -317,8 +321,61 @@ def test_hello_says_lightning(tmp_path):
     s = Signer("https://e", "t", Wallet(MN), policy(), store.Journal(str(tmp_path / "j.db")),
                client=httpx.Client(transport=httpx.MockTransport(handler)), ln=ReportLN([]))
     s.hello()
-    assert "lightning" in seen[0]["features"] and seen[0]["lightning"]["identity_pubkey"].startswith("02")
+    assert {"lightning", "ln_max_fee"} <= set(seen[0]["features"]) and seen[0]["lightning"]["identity_pubkey"].startswith("02")
     s2 = Signer("https://e", "t", Wallet(MN), policy(), store.Journal(str(tmp_path / "k.db")),
                 client=httpx.Client(transport=httpx.MockTransport(handler)))
     s2.hello()
-    assert "lightning" not in seen[1]["features"] and "lightning" not in seen[1]
+    assert "lightning" not in seen[1]["features"] and "ln_max_fee" not in seen[1]["features"] and "lightning" not in seen[1]
+
+
+# ------------------------------------------------------------------ max_fee: the backend's own fee limit (v2)
+def test_max_fee_lets_a_payout_through_when_the_fee_fits(env):
+    w, j, ln = env
+    ln.fee = 40
+    r = core.handle(wjob(1, make_invoice(1000), max_fee="40"), w, policy(), j, ln)
+    assert r["status"] == "signed" and ln.paid == [lnparse.payout_key("withdrawal:w1")]
+
+
+def test_max_fee_refuses_a_dearer_route_and_pays_nothing(env):
+    w, j, ln = env
+    ln.fee = 41   # under the policy's 500, over what the backend charged its user
+    r = core.handle(wjob(1, "bob@example.com", max_fee="40"), w, policy(), j, ln)
+    assert r["status"] == "refused" and "max_fee of 40" in r["reason"] and ln.paid == []
+    # nothing was claimed: the backend may refund, and the same withdrawal can't be paid behind its back
+    assert j.withdrawal_job("withdrawal:w1") is None
+
+
+def test_max_fee_never_raises_the_policy_cap(env):
+    w, j, ln = env
+    ln.fee = 501
+    r = core.handle(wjob(1, make_invoice(1000), max_fee="100000"), w, policy(), j, ln)
+    assert r["status"] == "refused" and "policy max 500" in r["reason"] and ln.paid == []
+
+
+@pytest.mark.parametrize("max_fee, signed", [
+    ("40", None),        # max_fee added after signing (v1 HMAC): someone loosened or tightened it
+    ("4000", "40"),      # raised after signing
+    (None, "40"),        # dropped after signing
+])
+def test_max_fee_must_be_the_signed_one(env, max_fee, signed):
+    w, j, ln = env
+    r = core.handle(wjob(1, make_invoice(1000), max_fee=max_fee, signed_max_fee=signed), w, policy(), j, ln)
+    assert r["status"] == "refused" and "authorization" in r["reason"] and ln.paid == []
+
+
+@pytest.mark.parametrize("bad", ["-1", "1.5", "", " 40", 40])
+def test_bad_max_fee_refused(env, bad):
+    w, j, ln = env
+    job = wjob(1, make_invoice(1000))
+    job["payload"]["withdrawal"]["max_fee"] = bad
+    r = core.handle(job, w, policy(), j, ln)
+    assert r["status"] == "refused" and ln.paid == []
+
+
+def test_max_fee_zero_means_fee_free_only(env):
+    w, j, ln = env
+    ln.fee = 0
+    assert core.handle(wjob(1, make_invoice(1000), max_fee="0"), w, policy(), j, ln)["status"] == "signed"
+    ln.fee = 1
+    r = core.handle(wjob(2, make_invoice(1000, payment_hash="ef" * 32), wid="w2", max_fee="0"), w, policy(), j, ln)
+    assert r["status"] == "refused"

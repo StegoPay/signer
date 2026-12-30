@@ -78,6 +78,8 @@ def _check_authorised(network: str, w: dict, o, policy: Policy) -> tuple[str, in
     amount = int(str(w.get("amount")))
     if amount <= 0:
         raise Refuse("withdrawal of zero; refusing")
+    if w.get("max_fee") is not None:
+        raise Refuse("max_fee is only for Lightning payouts")
     if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""),
                                                 w.get("withdrawal_id"), asset_id, w.get("to"), tag, str(amount)):
         raise Refuse("authorization does not match (not signed by your backend)")
@@ -282,8 +284,11 @@ def _ln_withdrawal(job_id: int, payload: dict, policy: Policy, journal: Journal,
         raise Refuse("withdrawal of zero; refusing")
     if w.get("destination_tag") is not None:
         raise Refuse("destination tag on Lightning")
+    max_fee = w.get("max_fee")
+    if max_fee is not None and (not isinstance(max_fee, str) or not max_fee.isdigit()):
+        raise Refuse("bad max_fee")
     if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""), w.get("withdrawal_id"),
-                                                LN_ASSET, to, None, str(amount)):
+                                                LN_ASSET, to, None, str(amount), max_fee):
         raise Refuse("authorization does not match (not signed by your backend)")
     try:
         dkind = lnparse.destination_kind(to, ln.chain)
@@ -326,6 +331,8 @@ def _ln_withdrawal(job_id: int, payload: dict, policy: Policy, journal: Journal,
         raise Refuse("the wallet read a different invoice")
     if q.fee_sats > cap:
         raise Refuse(f"fee {q.fee_sats} over policy max {cap}")
+    if max_fee is not None and q.fee_sats > int(max_fee):
+        raise Refuse(f"fee {q.fee_sats} sats over this withdrawal's max_fee of {max_fee}")
     if journal.spent_24h("fee:lightning") + q.fee_sats > policy.fee_budget("lightning"):
         raise Refuse(f"network fees on lightning would pass max_fee_per_24h ({policy.fee_budget('lightning')}) in the last 24 h")
 

@@ -11,7 +11,7 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
 LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
 LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
@@ -30,7 +30,7 @@ class Signer:
     def hello(self) -> dict:
         e = self.wallet.export()
         body = {"version": VERSION, "xpubs": e["xpubs"], "hot_addresses": e["hot_addresses"],
-                "policy_digest": self.policy.digest, "features": FEATURES + (["lightning"] if self.ln else [])}
+                "policy_digest": self.policy.digest, "features": FEATURES + (["lightning", "ln_max_fee"] if self.ln else [])}
         if self.ln:
             try:
                 body["lightning"] = self.ln.info()
