@@ -1,5 +1,7 @@
 """signer setup <token> | init | import | show | run   (data dir: $CDP_DATA_DIR, default /data)
 
+run            sign jobs. With BREEZ_API_KEY set it also runs a Lightning wallet made from the same recovery phrase.
+
 setup <token>  self-serve: make keys here, register them with the engine, write policy.yaml and the
                engine config, then show the recovery phrase to the person at the terminal (once)."""
 
@@ -177,9 +179,31 @@ def cmd_run() -> int:
         logging.warning("policy.yaml has no max_fee_per_24h for %s: using %dx max_fee per 24 h. Set your own limits "
                         "(template: signer/default_policy.py in github.com/StegoPay/signer) and restart.", ", ".join(unset),
                         LEGACY_BUDGET_MULTIPLE)
-    wallet = Wallet(store.load_seed(d, _seed_key()))
-    Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE))).run_forever()
+    mnemonic = store.load_seed(d, _seed_key())
+    wallet = Wallet(mnemonic)
+    ln = _lightning(mnemonic, d)
+    Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE)), ln=ln).run_forever()
     return 0
+
+
+def _lightning(mnemonic: str, d: str):
+    """The Lightning wallet when BREEZ_API_KEY is set (a free key from Breez), else None: Lightning stays off and
+    everything on-chain works as before. A Lightning wallet that won't start doesn't stop the signer either."""
+    key = os.environ.get("BREEZ_API_KEY", "").strip()
+    network = os.environ.get("CDP_LIGHTNING_NETWORK", "mainnet")   # regtest: tests only
+    if not key and network == "mainnet":
+        return None
+    from signer.lightning import LightningWallet
+    ln = LightningWallet(mnemonic, key or None, os.path.join(d, "lightning"), network)
+    try:
+        ln.start()
+        i = ln.info()
+        logging.info("Lightning on: wallet %s, balance %s sats", i["identity_pubkey"], i["balance_sats"])
+        return ln
+    except Exception as e:
+        logging.error("Lightning didn't start (%s: %s); running without it. Check BREEZ_API_KEY.", type(e).__name__, e)
+        ln.stop()
+        return None
 
 
 def main(argv: list[str] | None = None) -> int:

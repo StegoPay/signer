@@ -14,7 +14,7 @@ FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl", 
 class Network:
     id: str
     family: str
-    kind: str  # utxo | evm | tron | solana | xrpl
+    kind: str  # utxo | evm | tron | solana | xrpl | lightning
     confirmations: int  # default before deposit.confirmed (solana/xrpl: finalized/validated)
     chain_id: int | None = None
     native_asset: str = ""
@@ -51,6 +51,9 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     Network("tron", "tron", "tron", 19, native_asset="TRX"),
     Network("solana", "solana", "solana", 0, native_asset="SOL"),
     Network("xrpl", "xrpl", "xrpl", 0, native_asset="XRP"),
+    # Bitcoin over Lightning: the merchant's signer runs the wallet (Breez SDK on Spark) and reports payments,
+    # final as soon as they settle. Nothing to scan or sweep. On for an account once its signer runs Lightning.
+    Network("lightning", "lightning", "lightning", 0, native_asset="BTC-LN", default_on=False),
 ]}
 
 ASSETS: dict[str, Asset] = {a.id: a for a in [
@@ -76,6 +79,7 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("SOL", "solana", "SOL", 9),
     Asset("USDC-SOL", "solana", "USDC", 6, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
     Asset("XRP", "xrpl", "XRP", 6),
+    Asset("BTC-LN", "lightning", "BTC", 8),  # base unit: the satoshi, like BTC
 ]}
 
 # Assets customers can deposit / withdraw (POL is gas only).

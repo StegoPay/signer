@@ -9,3 +9,4 @@ solders
 xrpl-py
 tronpy
 base58
+breez-sdk-spark==0.32.0   # Lightning (on only with BREEZ_API_KEY); Linux wheels need glibc 2.31+

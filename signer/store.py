@@ -69,6 +69,7 @@ class Journal:
             CREATE TABLE IF NOT EXISTS spends (asset TEXT NOT NULL, amount TEXT NOT NULL, at REAL NOT NULL,
                                                job_id INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS ix_spends ON spends (asset, at);
+            CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
 
     def cached(self, job_id: int) -> dict | None:
@@ -83,6 +84,29 @@ class Journal:
         since = (now or time.time()) - 86400
         rows = self.db.execute("SELECT amount FROM spends WHERE asset=? AND at>=?", (asset, since)).fetchall()
         return sum(int(r[0]) for r in rows)
+
+    def begin(self, job_id: int, wkey: str, spends: list[tuple[str, int]], now: float | None = None) -> None:
+        """Claim a withdrawal and count its spends BEFORE money moves (Lightning pays from inside the signer, so there
+        is no signed transaction to store first). The job's result is recorded later, without claiming again."""
+        t = now or time.time()
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("INSERT INTO withdrawals (wkey, job_id, txid, at) VALUES (?,?,?,?)", (wkey, job_id, None, t))
+            for key, amount in spends:
+                self.db.execute("INSERT INTO spends (asset, amount, at, job_id) VALUES (?,?,?,?)",
+                                (key, str(amount), t, job_id))
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def get_value(self, key: str) -> str | None:
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_value(self, key: str, value: str) -> None:
+        self.db.execute("INSERT INTO kv (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, value))
 
     def record(self, job_id: int, result: dict, wkey: str | list[str] | None = None,
                spend: tuple[str, int] | list[tuple[str, int]] | None = None, now: float | None = None) -> None:

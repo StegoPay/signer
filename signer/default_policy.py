@@ -9,7 +9,7 @@ version: 1
 withdrawal_auth_secret: "{secret}"
 
 allowed_assets: [BTC, LTC, DOGE, ETH, ETH-BASE, ETH-ARB, BNB, USDT-ETH, USDC-ETH, USDT-BSC, USDC-BSC,
-                 USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP, DASH, ZEC]
+                 USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP, DASH, ZEC, BTC-LN]
 
 # Withdrawal caps, base units (comment = per withdrawal / per rolling 24 h). Start small; raise as you grow.
 withdrawals:
@@ -33,6 +33,7 @@ withdrawals:
   XRP:          {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 XRP
   DASH:         {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 10 / 100 DASH
   ZEC:          {{ max_per_withdrawal: "50000000",              max_per_24h: "500000000" }}              # 0.5 / 5 ZEC
+  BTC-LN:       {{ max_per_withdrawal: "2000000",               max_per_24h: "20000000" }}               # 0.02 / 0.2 BTC over Lightning
 
 # Highest network fee one transaction may pay, native base units. Missing network = all refused.
 max_fee:
@@ -49,6 +50,7 @@ max_fee:
   xrpl:     "100000"              # 0.1 XRP
   dash:     "100000"              # 0.001 DASH
   zcash:    "100000"              # 0.001 ZEC
+  lightning: "10000"              # 10,000 sats (only used if BREEZ_API_KEY turns Lightning on)
 
 # Total network fees this signer will pay per network in any rolling 24 hours (each transaction counts at
 # the most it could cost). Raise these if a busy day gets refused.
@@ -66,6 +68,7 @@ max_fee_per_24h:
   xrpl:     "10000000"              # 10 XRP
   dash:     "10000000"              # 0.1 DASH
   zcash:    "10000000"              # 0.1 ZEC
+  lightning: "200000"               # 200,000 sats
 
 # Gas sent to a deposit address before a token sweep (only to addresses this signer derives).
 gas_topup:

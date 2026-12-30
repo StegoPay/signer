@@ -11,23 +11,32 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
+LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
+LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
 
 
 class Signer:
     def __init__(self, engine_url: str, token: str, wallet: Wallet, policy: Policy, journal: Journal,
-                 client: httpx.Client | None = None):
+                 client: httpx.Client | None = None, ln=None):
         self.url = engine_url.rstrip("/")
         self.wallet, self.policy, self.journal = wallet, policy, journal
+        self.ln = ln                  # signer/lightning.py LightningWallet, or None
+        self._ln_reported = 0.0
         self.http = client or httpx.Client(timeout=30)
         self.http.headers["Authorization"] = f"Bearer {token}"
 
     def hello(self) -> dict:
         e = self.wallet.export()
-        r = self.http.post(f"{self.url}/v1/signer/hello", json={
-            "version": VERSION, "xpubs": e["xpubs"], "hot_addresses": e["hot_addresses"],
-            "policy_digest": self.policy.digest, "features": FEATURES})
+        body = {"version": VERSION, "xpubs": e["xpubs"], "hot_addresses": e["hot_addresses"],
+                "policy_digest": self.policy.digest, "features": FEATURES + (["lightning"] if self.ln else [])}
+        if self.ln:
+            try:
+                body["lightning"] = self.ln.info()
+            except Exception as e:  # the Lightning wallet is having trouble: on-chain work goes on
+                log.warning("Lightning wallet info failed: %s", e)
+        r = self.http.post(f"{self.url}/v1/signer/hello", json=body)
         if r.status_code != 200:
             raise RuntimeError(f"engine refused hello ({r.status_code}): {r.text[:300]}")
         return r.json()
@@ -37,7 +46,7 @@ class Signer:
         r.raise_for_status()
         done = 0
         for job in r.json():
-            result = core.handle(job, self.wallet, self.policy, self.journal)
+            result = core.handle(job, self.wallet, self.policy, self.journal, self.ln)
             log.info("job %s %s %s -> %s %s", job["job_id"], job["kind"], job["network"], result["status"],
                      result.get("reason", ""))
             for attempt in range(5):
@@ -51,6 +60,34 @@ class Signer:
             done += 1
         return done
 
+    def report_lightning(self, force: bool = False) -> int:
+        """Tell the engine what the Lightning wallet received and paid, when something changed or every
+        LN_REPORT_EVERY seconds. The engine takes the same report any number of times. Returns how many were sent."""
+        if not self.ln:
+            return 0
+        now = time.time()
+        if not (force or self.ln.changed.is_set() or now - self._ln_reported >= LN_REPORT_EVERY):
+            return 0
+        self.ln.changed.clear()
+        start = int(self.journal.get_value("ln_from") or 0)
+        sent = 0
+        while True:
+            batch = self.ln.payments_since(start)
+            if batch:
+                r = self.http.post(f"{self.url}/v1/signer/lightning/payments",
+                                   json={"payments": batch, "wallet": self.ln.info()})
+                r.raise_for_status()
+                sent += len(batch)
+            pending = [p["timestamp"] for p in batch if p["status"] == "pending"]
+            newest = max((p["timestamp"] for p in batch), default=start)
+            nxt = min(pending) if pending else max(start, newest - LN_OVERLAP)
+            self.journal.set_value("ln_from", str(nxt))
+            if len(batch) < 500 or nxt <= start:
+                break
+            start = nxt
+        self._ln_reported = now
+        return sent
+
     def run_forever(self, idle_sleep: float = 2.0) -> None:
         self.hello()
         log.info("connected to %s", self.url)
@@ -60,8 +97,18 @@ class Signer:
                 if time.time() - last_hello > 300:
                     self.hello()
                     last_hello = time.time()
-                if self.run_once() == 0:
-                    time.sleep(idle_sleep)
-            except (httpx.HTTPError, RuntimeError) as e:
+                done = self.run_once()
+                try:
+                    self.report_lightning(force=done > 0)
+                except httpx.HTTPError:
+                    raise
+                except Exception as e:  # Lightning trouble must not stop on-chain signing
+                    log.warning("Lightning report failed: %s", e)
+                if done == 0:
+                    if self.ln:
+                        self.ln.changed.wait(idle_sleep)   # a payment arriving wakes the loop at once
+                    else:
+                        time.sleep(idle_sleep)
+            except (httpx.HTTPError, RuntimeError, TimeoutError) as e:
                 log.warning("engine unreachable or refused: %s", e)
                 time.sleep(10)

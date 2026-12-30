@@ -1,11 +1,14 @@
 """Decide and sign one job (docs/design.md "Signer protocol" + "Trust model")."""
 
 import logging
+import re
+import time
 
-from stego_core import auth, zcash
+from stego_core import auth, lightning as lnparse, zcash
 from stego_core.assets import ASSETS, NETWORKS
 from stego_core.keys import Wallet, deposit_path, hot_path
 from signer.networks.base import Inspection, Refuse, signer_for
+from signer.lightning import idempotency_key
 from signer.policy import Policy
 from signer.store import Journal
 
@@ -13,6 +16,11 @@ log = logging.getLogger("cdp.signer")
 MAX_POOL_BATCH = 1000
 BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "dash", "zcash")   # one transaction can pay several people
 MAX_WITHDRAWAL_BATCH = 100
+LN_ASSET = "BTC-LN"
+LN_MAX_INVOICE_SATS = 10**8 * 10        # 10 BTC: far above any sane deposit; stops nonsense amounts
+LN_EXPIRY = (60, 7 * 86400)
+LN_MIN_TIME_LEFT = 30                   # don't start paying an invoice that expires within this many seconds
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _same_address(network: str, a: str, b: str) -> bool:
@@ -38,14 +46,18 @@ def _is_deposit_path(family: str, path: str) -> bool:
     return path.startswith(prefix) and path[len(prefix):].isdigit()
 
 
-def handle(job: dict, wallet: Wallet, policy: Policy, journal: Journal) -> dict:
-    """Returns the body to POST back: {"status": "signed", "signed": {...}} or {"status": "refused", ...}."""
+def handle(job: dict, wallet: Wallet, policy: Policy, journal: Journal, ln=None) -> dict:
+    """Returns the body to POST back: {"status": "signed", "signed": {...}} or {"status": "refused", ...}.
+    ln: the Lightning wallet (signer/lightning.py), or None when this signer doesn't run Lightning."""
     job_id = int(job["job_id"])
     cached = journal.cached(job_id)
     if cached is not None:
         return cached
     try:
-        result, wkey, spend = _decide(job, wallet, policy, journal)
+        if job.get("network") == "lightning":
+            result, wkey, spend = _decide_lightning(job, policy, journal, ln)
+        else:
+            result, wkey, spend = _decide(job, wallet, policy, journal)
     except Refuse as e:
         result, wkey, spend = {"status": "refused", "reason": str(e)[:400]}, None, None
     except Exception as e:  # undecodable / unexpected: refuse, never sign on an error path
@@ -218,3 +230,111 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
 
     signed = ns.sign(network, kind, tx, wallet, insp)
     return {"status": "signed", "signed": signed}, wkey, spends
+
+
+# ------------------------------------------------------------------ Lightning
+def _decide_lightning(job: dict, policy: Policy, journal: Journal, ln):
+    """Lightning jobs. Receiving (an invoice) can't lose money, so it needs only Lightning to be on. Paying needs
+    everything an on-chain payout needs: the merchant backend's authorization, BTC-LN in allowed_assets, its caps,
+    and max_fee.lightning. Here the signer pays itself, so the claim is journaled before any money moves."""
+    if ln is None:
+        raise Refuse("Lightning is not set up in this signer (set BREEZ_API_KEY and restart it)")
+    kind, payload = job["kind"], job["payload"]
+    if kind == "ln_invoice":
+        return _ln_invoice(payload, ln), None, None
+    if kind != "withdrawal":
+        raise Refuse(f"{kind} jobs don't exist on Lightning")
+    return _ln_withdrawal(int(job["job_id"]), payload, policy, journal, ln)
+
+
+def _ln_invoice(p: dict, ln) -> dict:
+    amount = p.get("amount_sats")
+    if amount is not None and (not isinstance(amount, int) or isinstance(amount, bool)
+                               or not 0 < amount <= LN_MAX_INVOICE_SATS):
+        raise Refuse("bad invoice amount")
+    desc, desc_hash = p.get("description"), p.get("description_hash")
+    if desc is not None and (not isinstance(desc, str) or len(desc) > 300):
+        raise Refuse("bad invoice description")
+    if desc_hash is not None and (not isinstance(desc_hash, str) or not _HEX64.match(desc_hash)):
+        raise Refuse("bad invoice description hash")
+    expiry = p.get("expiry_secs")
+    if not isinstance(expiry, int) or isinstance(expiry, bool) or not LN_EXPIRY[0] <= expiry <= LN_EXPIRY[1]:
+        raise Refuse("bad invoice expiry")
+    r = ln.create_invoice(amount, desc, desc_hash, expiry)
+    inv = lnparse.parse_invoice(r["invoice"])   # check the wallet made what was asked for
+    if inv.network != ln.chain or (amount is not None and inv.amount_msat != amount * 1000) \
+            or (amount is None and inv.amount_msat is not None) or (desc_hash and inv.description_hash != desc_hash):
+        raise Refuse("the Lightning wallet made a different invoice than asked")
+    return {"status": "signed", "signed": {"invoice": r["invoice"], "payment_hash": inv.payment_hash,
+                                           "expires_at": inv.expires_at}}
+
+
+def _ln_withdrawal(job_id: int, payload: dict, policy: Policy, journal: Journal, ln):
+    w = payload.get("withdrawal") or {}
+    if w.get("kind", "withdrawal") != "withdrawal":
+        raise Refuse("only withdrawals are paid over Lightning")
+    if w.get("asset") != LN_ASSET:
+        raise Refuse("asset does not belong to this network")
+    if not policy.asset_allowed(LN_ASSET):
+        raise Refuse(f"{LN_ASSET} is not in allowed_assets")
+    to, amount = w.get("to"), int(str(w.get("amount")))
+    if amount <= 0:
+        raise Refuse("withdrawal of zero; refusing")
+    if w.get("destination_tag") is not None:
+        raise Refuse("destination tag on Lightning")
+    if not auth.verify_withdrawal_authorization(policy.auth_secret, w.get("authorization", ""), w.get("withdrawal_id"),
+                                                LN_ASSET, to, None, str(amount)):
+        raise Refuse("authorization does not match (not signed by your backend)")
+    try:
+        dkind = lnparse.destination_kind(to, ln.chain)
+    except ValueError as e:
+        raise Refuse(f"not something Lightning can pay: {e}")
+    amountless = False
+    inv = None
+    if dkind == "invoice":
+        inv = lnparse.parse_invoice(to)
+        amountless = inv.amount_msat is None
+        if not amountless and inv.amount_msat != amount * 1000:
+            raise Refuse("the invoice is for a different amount than the authorised one")
+        if inv.expires_at - LN_MIN_TIME_LEFT <= time.time():
+            raise Refuse("the invoice has expired")
+
+    wkey = f"withdrawal:{w['withdrawal_id']}"
+    key = idempotency_key(wkey)
+    prior = journal.withdrawal_job(wkey)
+    if prior is not None and prior != job_id:
+        raise Refuse(f"already paid or paying withdrawal {w['withdrawal_id']} in job {prior}; refusing to pay again")
+    if prior == job_id:
+        # This job was claimed and then the signer stopped before it recorded the outcome. Never pay again blind:
+        # look the payment up. Not there = it never left; paying with the same key is then still safe.
+        found = ln.payment(key)
+        if found is not None:
+            return {"status": "signed", "signed": {"lightning": found}}, None, None
+    else:
+        _check_caps(LN_ASSET, amount, amount, policy, journal)
+
+    cap = policy.fee_cap("lightning")
+    if cap < 0:
+        raise Refuse("no max_fee set for lightning in policy.yaml")
+    try:
+        q = ln.quote(to, dkind, amount, amountless)
+    except Exception as e:
+        raise Refuse(f"can't pay this: {type(e).__name__}: {e}"[:300])
+    if q.amount_sats != amount:
+        raise Refuse(f"the wallet would pay {q.amount_sats} sats, not the authorised {amount}")
+    if inv is not None and q.payment_hash != inv.payment_hash:
+        raise Refuse("the wallet read a different invoice")
+    if q.fee_sats > cap:
+        raise Refuse(f"fee {q.fee_sats} over policy max {cap}")
+    if journal.spent_24h("fee:lightning") + q.fee_sats > policy.fee_budget("lightning"):
+        raise Refuse(f"network fees on lightning would pass max_fee_per_24h ({policy.fee_budget('lightning')}) in the last 24 h")
+
+    if prior is None:
+        journal.begin(job_id, wkey, [(LN_ASSET, amount)] + ([("fee:lightning", q.fee_sats)] if q.fee_sats else []))
+    # From here money may move: never answer "refused". If paying raises, the engine waits for the payment report.
+    try:
+        paid = ln.pay(q, key)
+    except Exception as e:
+        log.exception("paying withdrawal %s", w["withdrawal_id"])
+        paid = {"payment_id": key, "status": "unknown", "error": f"{type(e).__name__}: {e}"[:300]}
+    return {"status": "signed", "signed": {"lightning": paid}}, None, None

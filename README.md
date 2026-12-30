@@ -26,6 +26,13 @@ your server                                  StegoPay API (hosted)
   own as above, in order, against the transaction's real outputs. If one fails, nothing is signed.
 - **Dash and Zcash** (since 1.2; Zcash transparent t-addresses). An existing signer adds their public keys
   when it next connects. To allow their withdrawals, add `DASH` and `ZEC` to `assets` in your `policy.yaml`.
+- **Bitcoin over Lightning** (since 1.3, optional). With `BREEZ_API_KEY` set (a free key from
+  [Breez](https://breez.technology/request-api-key/)), the signer also runs a Lightning wallet (Breez SDK on Spark) made from
+  the same 24 words, so the same paper backup restores it in any Breez SDK wallet. It makes the invoices your customers
+  pay and pays your Lightning payouts itself, under the same rules: your backend's signature, `BTC-LN` in
+  `allowed_assets`, its caps under `withdrawals`, and `max_fee.lightning` (sats per payment). Each payout is recorded
+  before it is paid and is paid under a fixed idempotency key, so a retry or a restart never pays it twice. No channels
+  or liquidity to manage. Without the key, nothing changes.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install
@@ -50,10 +57,12 @@ Your keys, limits and history are in the data folder, so updating only replaces 
 ```bash
 docker pull ghcr.io/stegopay/signer:1
 docker rm -f stegopay-signer
-docker run -d --name stegopay-signer --restart unless-stopped -v ~/stegopay-signer/data:/data ghcr.io/stegopay/signer:1 run
+docker run -d --name stegopay-signer --restart unless-stopped --env-file ~/stegopay-signer/signer.env -v ~/stegopay-signer/data:/data ghcr.io/stegopay/signer:1 run
 ```
 
-If you set `CDP_SEED_KEY` or other variables on the old container, pass them again. Never run `setup` to update.
+`signer.env` holds optional settings such as `BREEZ_API_KEY=…` (the installer writes it; an empty file is fine, and
+older installs can create one with `touch ~/stegopay-signer/signer.env`). If you set `CDP_SEED_KEY` or other variables on
+the old container, put them there too. Never run `setup` to update.
 
 ## Commands
 
