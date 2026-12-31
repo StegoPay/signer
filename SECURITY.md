@@ -27,6 +27,33 @@ cosign verify \
 Use the identity exactly as shown, with the version's own tag. Releases before the first signed one have no signature.
 `gh attestation verify oci://<image> --repo StegoPay/signer` checks the build provenance as well.
 
+Without cosign installed, the same check runs in Docker with Sigstore's own cosign image, pinned by digest (the one
+`install.sh` uses is in its `COSIGN_IMAGE` line):
+
+```bash
+docker run --rm 'ghcr.io/sigstore/cosign/cosign:vA.B.C@sha256:<digest>' verify \
+  --certificate-identity 'https://github.com/StegoPay/signer/.github/workflows/release.yml@refs/tags/v1.6.0' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  'ghcr.io/stegopay/signer:1.6.0@sha256:<digest from the release page>'
+```
+
+**The installer.** `install.sh` runs this check before it pulls or runs the signer, for a new install and for
+`update`: with cosign if it's installed, else with that cosign image in Docker. If the check fails or can't run (for
+example, the server can't reach `ghcr.io` or `*.sigstore.dev`), it stops. It goes ahead without the check only when
+you set `STEGOPAY_SKIP_VERIFY=1`, and then prints a warning saying the signature is not being checked.
+
+From 1.6.2 on, each release has `install.sh` attached, rendered by the release workflow for that release's digest,
+with its sha256 in the release notes and in `install.sh.sha256`. StegoPay's API serves the same bytes for the version
+it pins, so you can compare the two or install from GitHub alone:
+
+```bash
+curl -fsSLO https://github.com/StegoPay/signer/releases/download/vX.Y.Z/install.sh
+echo '<sha256 from the release notes>  install.sh' | sha256sum -c -
+sh install.sh <setup token>
+```
+
+The setup token is a command-line argument, never part of the file, which is why the file can be the same for everyone.
+
 Install and update by digest, never by a tag alone. `:1` and `:latest` still exist so old installs keep working, but a
 tag can be pointed at another image and a digest can't.
 
@@ -46,7 +73,8 @@ tag can be pointed at another image and a digest can't.
   We limit who can.
 - Our own server being compromised. Our dashboard's install command and `install.sh` come from StegoPay's servers, which
   could serve another digest along with a matching check. Compare the digest with the release page on GitHub, which we
-  don't serve.
+  don't serve, or use the `install.sh` attached to the release (check its sha256 against the release notes).
+- Running with `STEGOPAY_SKIP_VERIFY=1`. The signature is then not checked at all.
 - Packages that were already bad when we pinned them. Hashes stop later changes, not that. pip also doesn't
   hash-check the build tools it fetches to build `embit`, the one package installed from source.
 - A compromise of GitHub, Sigstore or the Python base image itself.

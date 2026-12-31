@@ -1,0 +1,130 @@
+#!/bin/sh
+# StegoPay signer installer. Usage: curl -fsSL __ENGINE__/install.sh | sh -s -- <setup token>
+# Update a running signer to the image below:  curl -fsSL __ENGINE__/install.sh | sh -s -- update
+# What it does: checks the signer image's signature (and stops if it can't), pulls it, makes your keys INSIDE it on
+# this server (they never leave), registers the public keys with StegoPay, then keeps the signer running under Docker.
+#
+# From signer 1.6.2 on, the same file, byte for byte, is attached to the signer's GitHub release with its sha256:
+# __SIGNER_RELEASE__  To run that copy instead, download install.sh from that page, check its sha256
+# against the release notes, then run: sh install.sh <setup token>
+set -eu
+ENGINE="__ENGINE__"
+# One exact image, pinned by digest.
+IMAGE="__IMAGE__"
+SIGNER_IDENTITY="__SIGNER_IDENTITY__"
+SIGNER_ISSUER="__SIGNER_ISSUER__"
+RELEASE="__SIGNER_RELEASE__"
+# Sigstore's own cosign image, pinned by digest, used to check the signature when cosign isn't installed here.
+COSIGN_IMAGE="__COSIGN_IMAGE__"
+# The setup token is the first argument, never part of this file.
+TOKEN="${1:-}"
+DIR="${CDP_SIGNER_DIR:-$HOME/stegopay-signer}"
+ENVFILE="$DIR/signer.env"
+
+# Checks that IMAGE was signed by the signer repo's release workflow for this version, before anything pulls or runs
+# it. With cosign if it's installed, else with Sigstore's cosign image in Docker (needs to reach ghcr.io and
+# Sigstore: fulcio, rekor and tuf-repo-cdn .sigstore.dev). If the check fails or can't run, the script stops.
+check_image() {
+  if [ "${STEGOPAY_SKIP_VERIFY:-}" = "1" ]; then
+    echo "" >&2
+    echo "WARNING: STEGOPAY_SKIP_VERIFY=1 is set, so the signature of $IMAGE is NOT being checked." >&2
+    echo "WARNING: nothing here proves this image was built by $SIGNER_IDENTITY." >&2
+    echo "WARNING: check it yourself before trusting it with your keys:" >&2
+    echo "WARNING:   cosign verify --certificate-identity '$SIGNER_IDENTITY' --certificate-oidc-issuer '$SIGNER_ISSUER' '$IMAGE'" >&2
+    echo "WARNING: and make sure the digest is the one on $RELEASE" >&2
+    echo "" >&2
+    return 0
+  fi
+  if command -v cosign >/dev/null 2>&1; then
+    echo "Checking the signature of $IMAGE with cosign ..."
+    if cosign verify --certificate-identity "$SIGNER_IDENTITY" --certificate-oidc-issuer "$SIGNER_ISSUER" "$IMAGE" >/dev/null; then
+      echo "Signature checked: built by $SIGNER_IDENTITY"
+      return 0
+    fi
+  else
+    echo "Checking the signature of $IMAGE with Sigstore's cosign image ($COSIGN_IMAGE) ..."
+    if docker run --rm "$COSIGN_IMAGE" verify --certificate-identity "$SIGNER_IDENTITY" --certificate-oidc-issuer "$SIGNER_ISSUER" "$IMAGE" >/dev/null; then
+      echo "Signature checked: built by $SIGNER_IDENTITY"
+      return 0
+    fi
+  fi
+  echo "" >&2
+  echo "Stopped: the signature of $IMAGE did not check out, or could not be checked (see the error above)." >&2
+  echo "The signer image was not pulled or run. Do not run this image until its signature checks out." >&2
+  echo "If this server can't reach ghcr.io or sigstore.dev, allow that and run this again, or install cosign" >&2
+  echo "(https://docs.sigstore.dev/cosign/system_config/installation/). If the signature itself failed, tell StegoPay." >&2
+  echo "Only if you have checked the image yourself, skip this check by running sh with STEGOPAY_SKIP_VERIFY=1, e.g." >&2
+  echo "  curl -fsSL $ENGINE/install.sh | STEGOPAY_SKIP_VERIFY=1 sh -s -- <setup token, or update>" >&2
+  exit 1
+}
+
+start_signer() {
+  docker rm -f stegopay-signer >/dev/null 2>&1 || true
+  docker run -d --name stegopay-signer --restart unless-stopped --env-file "$ENVFILE" -v "$DIR/data:/data" "$IMAGE" run >/dev/null
+}
+
+if [ -z "$TOKEN" ]; then
+  echo "usage: curl -fsSL $ENGINE/install.sh | sh -s -- <setup token from your dashboard>" >&2
+  echo "       curl -fsSL $ENGINE/install.sh | sh -s -- update     (update a running signer)" >&2
+  exit 1
+fi
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Docker is required. Install it (https://docs.docker.com/engine/install/) and run this again." >&2
+  exit 1
+fi
+
+if [ "$TOKEN" = "update" ]; then
+  # keys, limits and history stay in $DIR/data; only the container is replaced
+  if [ ! -d "$DIR/data" ]; then
+    echo "No signer found in $DIR. To set one up, use the install command from your dashboard." >&2
+    exit 1
+  fi
+  check_image
+  docker pull "$IMAGE"
+  if [ ! -f "$ENVFILE" ]; then (umask 077 && : > "$ENVFILE"); fi
+  start_signer
+  echo "Updated. The signer now runs $IMAGE"
+  echo "  Logs: docker logs -f stegopay-signer"
+  exit 0
+fi
+
+check_image
+# a real terminal, not just a /dev/tty file: the recovery phrase is shown there and must not end up in a log
+if ! (: </dev/tty) 2>/dev/null; then
+  echo "Run this yourself in a terminal: it shows your recovery phrase, which must not end up in a log." >&2
+  exit 1
+fi
+
+mkdir -p "$DIR/data"
+chmod 700 "$DIR" "$DIR/data"
+# the image runs as uid 10001
+if [ "$(id -u)" = "0" ]; then chown -R 10001:10001 "$DIR/data"; else docker run --rm -u 0 -v "$DIR/data:/data" --entrypoint chown "$IMAGE" -R 10001:10001 /data 2>/dev/null || true; fi
+
+echo "Pulling $IMAGE ..."
+docker pull "$IMAGE"
+
+echo "Making your keys on this server ..."
+docker run --rm -it -v "$DIR/data:/data" -e CDP_ENGINE_URL="$ENGINE" "$IMAGE" setup "$TOKEN" </dev/tty
+
+# Optional: Bitcoin over Lightning. The signer runs a Lightning wallet from the same 24 words; it needs a free API key
+# from Breez (https://breez.technology/request-api-key/). Kept in signer.env, outside the data folder.
+if [ ! -f "$ENVFILE" ]; then
+  printf "\nAccept Bitcoin over Lightning too? Paste your Breez API key, or press Enter to skip (you can add it later): "
+  read -r BREEZ </dev/tty || BREEZ=""
+  umask 077
+  if [ -n "$BREEZ" ]; then printf "BREEZ_API_KEY=%s\n" "$BREEZ" > "$ENVFILE"; else : > "$ENVFILE"; fi
+fi
+
+start_signer
+
+echo ""
+echo "Done. The signer is running in Docker as 'stegopay-signer'."
+echo "  Logs:     docker logs -f stegopay-signer"
+echo "  Policy:   $DIR/data/policy.yaml  (limits; restart the signer after editing)"
+echo "  Back up:  the 24-word phrase you wrote down. $DIR/data holds the keys: keep this server safe."
+if grep -q "^BREEZ_API_KEY=" "$ENVFILE" 2>/dev/null; then
+  echo "  Lightning: on (the same 24 words recover it). Check: docker logs stegopay-signer | grep Lightning"
+else
+  echo "  Lightning: off. To turn it on later, put BREEZ_API_KEY=<key> in $ENVFILE and run the update below."
+fi
+echo "  Update:   curl -fsSL $ENGINE/install.sh | sh -s -- update"
