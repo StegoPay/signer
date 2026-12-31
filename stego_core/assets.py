@@ -22,6 +22,9 @@ class Network:
     # False: a family added after launch. It goes live for an account once that account's signer sends
     # its keys (engine/tenants.py _switch_on_family); an operator can also enable it (admin enable-network).
     default_on: bool = True
+    # A network added after signers were already out (same keys, e.g. a new EVM chain): the engine offers it to a
+    # live account only while that account's signer reports this feature in hello (signer/client.py features()).
+    signer_feature: str | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,9 @@ class Asset:
     symbol: str
     decimals: int
     contract: str | None = None  # ERC20/TRC20 contract or SPL mint; None = native coin
+    # A token added after signers were already out: older signers refuse its contract, so the engine offers it to a
+    # live account only while that account's signer reports this feature.
+    signer_feature: str | None = None
 
     @property
     def native(self) -> bool:
@@ -48,6 +54,12 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     Network("arbitrum", "evm", "evm", 20, chain_id=42161, native_asset="ETH-ARB"),
     Network("bsc", "evm", "evm", 15, chain_id=56, native_asset="BNB", poa=True),
     Network("polygon", "evm", "evm", 128, chain_id=137, native_asset="POL", poa=True),
+    Network("optimism", "evm", "evm", 20, chain_id=10, native_asset="ETH-OP", default_on=False,
+            signer_feature="net_optimism"),
+    Network("avalanche", "evm", "evm", 4, chain_id=43114, native_asset="AVAX", default_on=False,
+            signer_feature="net_avalanche"),  # Snowman: a block the node serves is final
+    Network("linea", "evm", "evm", 20, chain_id=59144, native_asset="ETH-LINEA", default_on=False,
+            signer_feature="net_linea"),
     Network("tron", "tron", "tron", 19, native_asset="TRX"),
     Network("solana", "solana", "solana", 0, native_asset="SOL"),
     Network("xrpl", "xrpl", "xrpl", 0, native_asset="XRP"),
@@ -55,6 +67,10 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     # final as soon as they settle. Nothing to scan or sweep. On for an account once its signer runs Lightning.
     Network("lightning", "lightning", "lightning", 0, native_asset="BTC-LN", default_on=False),
 ]}
+
+V2 = "assets_v2"
+# The first signer version that reports each feature (for "update your signer" messages).
+SIGNER_FEATURE_SINCE = {"assets_v2": "1.5.0", "net_optimism": "1.5.0", "net_avalanche": "1.5.0", "net_linea": "1.5.0"}
 
 ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("BTC", "bitcoin", "BTC", 8),
@@ -74,6 +90,23 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("USDC-BSC", "bsc", "USDC", 18, "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d"),
     Asset("USDT-POLYGON", "polygon", "USDT", 6, "0xc2132D05D31c914a87C6611C10748AEb04B58e8F"),
     Asset("USDC-BASE", "base", "USDC", 6, "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
+    # Added 2027-01 (signer 1.5.0). Each contract is from the issuer's own page (Circle, Tether / USDT0, Sky
+    # chainlog, Paxos) and was checked on chain (symbol, decimals) on 2026-12-31.
+    Asset("USDC-POLYGON", "polygon", "USDC", 6, "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", V2),  # native, not USDC.e
+    Asset("USDC-ARB", "arbitrum", "USDC", 6, "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", V2),      # native, not USDC.e
+    Asset("USDT-ARB", "arbitrum", "USDT", 6, "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", V2),      # USDT0 (symbol USD₮0)
+    Asset("EURC-ETH", "ethereum", "EURC", 6, "0x1aBaEA1f7C830bD89Acc67eC4af516284b1bC33c", V2),
+    Asset("EURC-BASE", "base", "EURC", 6, "0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42", V2),
+    Asset("DAI-ETH", "ethereum", "DAI", 18, "0x6B175474E89094C44Da98b954EedeAC495271d0F", V2),
+    Asset("PYUSD-ETH", "ethereum", "PYUSD", 6, "0x6c3ea9036406852006290770BEdFcAbA0e23A0e8", V2),
+    Asset("ETH-OP", "optimism", "ETH", 18),
+    Asset("USDC-OP", "optimism", "USDC", 6, "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
+    Asset("USDT-OP", "optimism", "USDT", 6, "0x01bFF41798a0BcF287b996046Ca68b395DbC1071"),           # USDT0
+    Asset("AVAX", "avalanche", "AVAX", 18),
+    Asset("USDC-AVAX", "avalanche", "USDC", 6, "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E"),
+    Asset("USDT-AVAX", "avalanche", "USDT", 6, "0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7"),        # Tether-issued
+    Asset("ETH-LINEA", "linea", "ETH", 18),
+    Asset("USDC-LINEA", "linea", "USDC", 6, "0x176211869cA2b568f2A7D4EE941E073a821EE1ff"),           # Tether lists no USDT here
     Asset("TRX", "tron", "TRX", 6),
     Asset("USDT-TRON", "tron", "USDT", 6, "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"),
     Asset("SOL", "solana", "SOL", 9),

@@ -33,6 +33,12 @@ your server                                  StegoPay API (hosted)
   `allowed_assets`, its caps under `withdrawals`, and `max_fee.lightning` (sats per payment). Each payout is recorded
   before it is paid and is paid under a fixed idempotency key, so a retry or a restart never pays it twice. No channels
   or liquidity to manage. Without the key, nothing changes.
+- **More EVM coins** (since 1.5): USDC on Polygon and Arbitrum, USDT on Arbitrum, EURC (Ethereum, Base), DAI and PYUSD
+  (Ethereum), and three more networks with their coin and stablecoins: Optimism (ETH, USDC, USDT), Avalanche C-Chain
+  (AVAX, USDC, USDT) and Linea (ETH, USDC). The same EVM keys and addresses; nothing new to back up. An existing signer
+  tells StegoPay it can take them once updated. To take the new networks, add their lines under `max_fee`,
+  `max_fee_per_24h` and `gas_topup` (see `signer/default_policy.py`), and to pay out any new coin, add it to
+  `allowed_assets` with caps under `withdrawals`. Until then StegoPay doesn't offer them for your account.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install

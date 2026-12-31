@@ -1,4 +1,4 @@
-"""EVM signing (ethereum, base, arbitrum, bsc, polygon) inside the merchant's signer.
+"""EVM signing (ethereum, base, arbitrum, bsc, polygon, optimism, avalanche, linea) inside the merchant's signer.
 
 inspect() reads only the unsigned tx fields themselves: chain id, to, value, data, gas, fee.
 Plain transfers of the native coin, or exactly ERC-20 transfer(address,uint256) on a known
@@ -11,7 +11,7 @@ from eth_utils import keccak, to_checksum_address
 from stego_core.assets import NETWORKS, token_by_contract
 from signer.networks.base import Inspection, NetworkSigner, Refuse, Transfer, register
 
-EVM_NETWORKS = ("ethereum", "base", "arbitrum", "bsc", "polygon")
+EVM_NETWORKS = ("ethereum", "base", "arbitrum", "bsc", "polygon", "optimism", "avalanche", "linea")
 TRANSFER_SELECTOR = "a9059cbb"
 _ALLOWED_KEYS = {"type", "chainId", "nonce", "to", "value", "data", "gas", "maxFeePerGas",
                  "maxPriorityFeePerGas", "gasPrice", "from"}
