@@ -49,22 +49,32 @@ From your StegoPay dashboard, **Get started → Go live** gives a one-line comma
 curl -fsSL <your StegoPay API URL>/install.sh | sh -s -- <setup token>
 ```
 
-It pulls `ghcr.io/stegopay/signer`, runs `signer setup` (makes the keys, registers the public keys, writes
-`policy.yaml`, shows your 24-word recovery phrase **once**) and starts the signer under Docker. Read
-`install.sh` first if you like: it's short.
+It pulls one exact signer image, `ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest>`, checks its signature if
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) is installed, runs `signer setup` (makes the
+keys, registers the public keys, writes `policy.yaml`, shows your 24-word recovery phrase **once**) and starts the
+signer under Docker. Read `install.sh` first if you like: it's short. Check that the digest it uses is the one on this
+version's [release page](https://github.com/StegoPay/signer/releases): see [SECURITY.md](SECURITY.md#checking-a-signer-image).
 
 Write the recovery phrase on paper. It's the only backup of your funds. Never paste it into a website,
 chat or AI agent.
 
 ### Update
 
-Your keys, limits and history are in the data folder, so updating only replaces the container:
+Your keys, limits and history are in the data folder, so updating only replaces the container. Take the image and
+the tag from the version's [release page](https://github.com/StegoPay/signer/releases), check it, then swap the
+container:
 
 ```bash
-docker pull ghcr.io/stegopay/signer:1
+IMAGE='ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest from the release page>'
+cosign verify --certificate-identity 'https://github.com/StegoPay/signer/.github/workflows/release.yml@refs/tags/vX.Y.Z' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' "$IMAGE"
+docker pull "$IMAGE"
 docker rm -f stegopay-signer
-docker run -d --name stegopay-signer --restart unless-stopped --env-file ~/stegopay-signer/signer.env -v ~/stegopay-signer/data:/data ghcr.io/stegopay/signer:1 run
+docker run -d --name stegopay-signer --restart unless-stopped --env-file ~/stegopay-signer/signer.env -v ~/stegopay-signer/data:/data "$IMAGE" run
 ```
+
+Don't update from `:1` or `:latest`. They still exist so old installs keep working, but a tag can be moved and a digest
+can't.
 
 `signer.env` holds optional settings such as `BREEZ_API_KEY=…` (the installer writes it; an empty file is fine, and
 older installs can create one with `touch ~/stegopay-signer/signer.env`). If you set `CDP_SEED_KEY` or other variables on
@@ -85,9 +95,12 @@ Set `CDP_SEED_KEY` to encrypt the seed at rest.
 ## Develop
 
 ```bash
-pip install -r requirements.txt pytest
+pip install --require-hashes -r requirements.txt
+pip install pytest
 pytest -q
 ```
+
+`requirements.txt` is hash-locked from `requirements.in`; the comment at the top of `requirements.in` says how to re-lock.
 
 This repository is exported from StegoPay's main codebase, where end-to-end tests also check that the
 API's deposit addresses match the signer's keys. Issues and pull requests are welcome here.

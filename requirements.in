@@ -1,0 +1,19 @@
+# Top-level packages the signer needs. requirements-signer.txt is the hash-locked list built from this file;
+# the signer image installs only that (pip --require-hashes). After changing this file, re-lock:
+#   uv pip compile requirements-signer.in --python-version 3.11 --python-platform x86_64-manylinux_2_36 --generate-hashes -o requirements-signer.txt
+# and check arm64 resolves to the same pins (no output = same):
+#   uv pip compile requirements-signer.in --python-version 3.11 --python-platform aarch64-manylinux_2_36 --generate-hashes --no-header | diff - <(grep -v '^#' requirements-signer.txt)
+# Add --upgrade-package <name> (or --upgrade) to move pins on purpose. In the public signer repo these files are
+# requirements.in and requirements.txt.
+httpx
+pyyaml
+cryptography
+bip_utils
+embit
+eth-account
+rlp
+solders
+xrpl-py
+tronpy
+base58
+breez-sdk-spark==0.32.0   # Lightning (on only with BREEZ_API_KEY); Linux wheels need glibc 2.31+

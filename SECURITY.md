@@ -7,3 +7,46 @@ Please don't open a public issue for anything that could put funds at risk. We'l
 
 In scope: anything that lets someone other than the merchant make the signer sign, read or leak the seed,
 or bypass `policy.yaml` (assets, caps, fee limits, cold addresses).
+
+## Checking a signer image
+
+Each release is built, pushed and signed by [`.github/workflows/release.yml`](.github/workflows/release.yml) when a
+version tag is pushed. The signature is keyless ([Sigstore cosign](https://docs.sigstore.dev/)): GitHub vouches that it
+came from that workflow file, in this repository, run for that tag. No one holds a signing key that could leak.
+
+The release page on GitHub (<https://github.com/StegoPay/signer/releases>) gives the image for each version as
+`ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest>` and the command to check it. For version 1.6.0, for example:
+
+```bash
+cosign verify \
+  --certificate-identity 'https://github.com/StegoPay/signer/.github/workflows/release.yml@refs/tags/v1.6.0' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+  'ghcr.io/stegopay/signer:1.6.0@sha256:<digest from the release page>'
+```
+
+Use the identity exactly as shown, with the version's own tag. Releases before the first signed one have no signature.
+`gh attestation verify oci://<image> --repo StegoPay/signer` checks the build provenance as well.
+
+Install and update by digest, never by a tag alone. `:1` and `:latest` still exist so old installs keep working, but a
+tag can be pointed at another image and a digest can't.
+
+**What this protects against**
+
+- Someone who can publish to our container registry, but can't push tags to this repository, shipping a different image:
+  it won't match the digest, and they can't make a signature for it.
+- A tag being moved to another image, or a copy changed by a mirror or proxy on the way to your server.
+- A changed dependency: Python packages are installed only if their hashes match `requirements.txt`, and the base image
+  is pinned by digest.
+
+**What it doesn't protect against**
+
+- Bad code that is merged here and released. The workflow signs whatever the tag points at, so the signature says where
+  an image was built, not that its code is safe. The code is open: read the changes between releases.
+- Someone who can push tags to this repository or change its workflow: they can get a valid signature for their own tag.
+  We limit who can.
+- Our own server being compromised. Our dashboard's install command and `install.sh` come from StegoPay's servers, which
+  could serve another digest along with a matching check. Compare the digest with the release page on GitHub, which we
+  don't serve.
+- Packages that were already bad when we pinned them. Hashes stop later changes, not that. pip also doesn't
+  hash-check the build tools it fetches to build `embit`, the one package installed from source.
+- A compromise of GitHub, Sigstore or the Python base image itself.
