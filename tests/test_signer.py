@@ -247,3 +247,49 @@ def test_default_policy_sets_daily_budgets_for_every_capped_network():
     assert set(p.max_topup_24h) == set(p.max_topup)
     for n in p.max_fee:
         assert p.max_fee_24h[n] >= 10 * p.max_fee[n]  # room for ordinary daily traffic
+
+
+# ------------------------------------------------------------------ coins added in 1.5.0 (no engine needed)
+def _evm_transfer(network, contract, wallet):
+    from stego_core.assets import NETWORKS
+    from stego_core.keys import hot_path
+    to = "0x000000000000000000000000000000000000dEaD"
+    data = "0xa9059cbb" + to[2:].lower().rjust(64, "0") + hex(10**6)[2:].rjust(64, "0")
+    return {"unsigned": {"type": 2, "chainId": NETWORKS[network].chain_id, "nonce": "0x0", "to": contract,
+                         "value": "0x0", "data": data, "gas": hex(80000), "maxFeePerGas": hex(10**9),
+                         "maxPriorityFeePerGas": hex(10**8), "from": wallet.hot_key("evm").address},
+            "from_path": hot_path("evm")}
+
+
+@pytest.mark.parametrize("asset_id", ["USDC-POLYGON", "USDC-ARB", "USDT-ARB", "EURC-ETH", "EURC-BASE", "DAI-ETH",
+                                      "PYUSD-ETH", "USDC-OP", "USDT-OP", "USDC-AVAX", "USDT-AVAX", "USDC-LINEA"])
+def test_evm_signer_knows_the_1_5_tokens(wallet, asset_id):
+    from stego_core.assets import ASSETS
+    from signer.networks.evm import EvmSigner
+    a = ASSETS[asset_id]
+    insp = EvmSigner().inspect(a.network, "withdrawal", _evm_transfer(a.network, a.contract, wallet), wallet)
+    assert insp.transfers[0].asset == asset_id and insp.transfers[0].amount == 10**6
+
+
+@pytest.mark.parametrize("network,contract", [
+    ("polygon", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"),    # bridged USDC.e, not the native USDC we list
+    ("arbitrum", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8"),   # bridged USDC.e
+    ("optimism", "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff86"),   # USDC with the last digit changed
+    ("optimism", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"),   # Arbitrum's USDC, on the wrong chain
+])
+def test_evm_signer_refuses_lookalike_contracts(wallet, network, contract):
+    from signer.networks.base import Refuse
+    from signer.networks.evm import EvmSigner
+    with pytest.raises(Refuse, match="not a known token contract"):
+        EvmSigner().inspect(network, "withdrawal", _evm_transfer(network, contract, wallet), wallet)
+
+
+def test_hello_features_follow_the_policy():
+    from signer import default_policy
+    from signer.client import features
+    full = yaml.safe_load(default_policy.render("s" * 40))
+    assert {"withdrawal_batch", "assets_v2", "net_optimism", "net_avalanche", "net_linea"} <= set(features(Policy(full)))
+    full["max_fee"].pop("linea")
+    full["gas_topup"]["max_amount"].pop("avalanche")
+    f = features(Policy(full))
+    assert "net_linea" not in f and "net_avalanche" not in f and "net_optimism" in f

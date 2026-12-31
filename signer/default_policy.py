@@ -9,7 +9,9 @@ version: 1
 withdrawal_auth_secret: "{secret}"
 
 allowed_assets: [BTC, LTC, DOGE, ETH, ETH-BASE, ETH-ARB, BNB, USDT-ETH, USDC-ETH, USDT-BSC, USDC-BSC,
-                 USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP, DASH, ZEC, BTC-LN]
+                 USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP, DASH, ZEC, BTC-LN,
+                 USDC-POLYGON, USDC-ARB, USDT-ARB, EURC-ETH, EURC-BASE, DAI-ETH, PYUSD-ETH,
+                 ETH-OP, USDC-OP, USDT-OP, AVAX, USDC-AVAX, USDT-AVAX, ETH-LINEA, USDC-LINEA]
 
 # Withdrawal caps, base units (comment = per withdrawal / per rolling 24 h). Start small; raise as you grow.
 withdrawals:
@@ -34,6 +36,21 @@ withdrawals:
   DASH:         {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 10 / 100 DASH
   ZEC:          {{ max_per_withdrawal: "50000000",              max_per_24h: "500000000" }}              # 0.5 / 5 ZEC
   BTC-LN:       {{ max_per_withdrawal: "2000000",               max_per_24h: "20000000" }}               # 0.02 / 0.2 BTC over Lightning
+  USDC-POLYGON: {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  USDC-ARB:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  USDT-ARB:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  EURC-ETH:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 EURC
+  EURC-BASE:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 EURC
+  DAI-ETH:      {{ max_per_withdrawal: "1000000000000000000000", max_per_24h: "10000000000000000000000" }} # 1,000 / 10,000 DAI (18 dp)
+  PYUSD-ETH:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 PYUSD
+  ETH-OP:       {{ max_per_withdrawal: "500000000000000000",    max_per_24h: "5000000000000000000" }}    # 0.5 / 5 ETH
+  USDC-OP:      {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  USDT-OP:      {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  AVAX:         {{ max_per_withdrawal: "100000000000000000000", max_per_24h: "1000000000000000000000" }} # 100 / 1,000 AVAX
+  USDC-AVAX:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
+  USDT-AVAX:    {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  ETH-LINEA:    {{ max_per_withdrawal: "500000000000000000",    max_per_24h: "5000000000000000000" }}    # 0.5 / 5 ETH
+  USDC-LINEA:   {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDC
 
 # Highest network fee one transaction may pay, native base units. Missing network = all refused.
 max_fee:
@@ -51,6 +68,9 @@ max_fee:
   dash:     "100000"              # 0.001 DASH
   zcash:    "100000"              # 0.001 ZEC
   lightning: "10000"              # 10,000 sats (only used if BREEZ_API_KEY turns Lightning on)
+  optimism: "200000000000000"     # 0.0002 ETH
+  avalanche: "20000000000000000"  # 0.02 AVAX
+  linea:    "200000000000000"     # 0.0002 ETH
 
 # Total network fees this signer will pay per network in any rolling 24 hours (each transaction counts at
 # the most it could cost). Raise these if a busy day gets refused.
@@ -69,6 +89,9 @@ max_fee_per_24h:
   dash:     "10000000"              # 0.1 DASH
   zcash:    "10000000"              # 0.1 ZEC
   lightning: "200000"               # 200,000 sats
+  optimism: "20000000000000000"     # 0.02 ETH
+  avalanche: "2000000000000000000"  # 2 AVAX
+  linea:    "20000000000000000"     # 0.02 ETH
 
 # Gas sent to a deposit address before a token sweep (only to addresses this signer derives).
 gas_topup:
@@ -79,6 +102,9 @@ gas_topup:
     bsc:      "2000000000000000"    # 0.002 BNB
     polygon:  "1000000000000000000" # 1 POL
     tron:     "35000000"            # 35 TRX
+    optimism: "500000000000000"     # 0.0005 ETH
+    avalanche: "50000000000000000"  # 0.05 AVAX
+    linea:    "500000000000000"     # 0.0005 ETH
   max_per_24h:                      # total top-ups per rolling 24 hours
     ethereum: "250000000000000000"  # 0.25 ETH
     base:     "25000000000000000"   # 0.025 ETH
@@ -86,6 +112,9 @@ gas_topup:
     bsc:      "100000000000000000"  # 0.1 BNB
     polygon:  "50000000000000000000" # 50 POL
     tron:     "3500000000"          # 3,500 TRX
+    optimism: "25000000000000000"   # 0.025 ETH
+    avalanche: "2500000000000000000" # 2.5 AVAX
+    linea:    "25000000000000000"   # 0.025 ETH
 
 # Treasury transfers go ONLY to these addresses. Add your cold wallets, e.g.
 #   ethereum: ["0x..."]
