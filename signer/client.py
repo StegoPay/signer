@@ -13,7 +13,7 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
 LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
 LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
