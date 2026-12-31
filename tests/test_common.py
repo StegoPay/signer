@@ -116,3 +116,105 @@ class TestAuth:
         assert not auth.verify_webhook("ws", "1000", body, sig, now=1400)
         assert not auth.verify_webhook("ws", "1000", body + b" ", sig, now=1100)
         assert not auth.verify_webhook("ws", "x", body, sig, now=1100)
+
+
+# ---------------------------------------------------------------- recovery without StegoPay
+# stegopay.com/docs/recovery tells merchants which path and address type to give another wallet. These checks derive
+# each address from that path with other libraries than the signer's (embit, eth-account, solders, base58), so the
+# guide and the signer can't drift apart. "abandon ... about" is the public BIP-39 test phrase: never a real one.
+def _recovery_address(kind: str, path: str, mnemonic: str = MN) -> str:
+    import base58
+    from eth_account import Account
+    from embit import bip32, bip39, script
+    from embit import base58 as eb58
+    from embit.hashes import hash160
+    from embit.networks import NETWORKS as EMBIT
+    from solders.keypair import Keypair
+    seed = bip39.mnemonic_to_seed(mnemonic)
+    if kind == "ton":
+        # SLIP-10 ed25519 (solders) and bip_utils' own v4R2 encoder: what Tonkeeper, MyTonWallet and Trust Wallet
+        # derive from a BIP-39 phrase (wallet v4R2, workchain 0, wallet id 698983191), shown non-bounceable (UQ...)
+        from bip_utils import TonAddrEncoder
+        pub = bytes(Keypair.from_seed_and_derivation_path(seed, path).pubkey())
+        return TonAddrEncoder.EncodeKey(b"\x00" + pub)
+    if kind == "solana":
+        return str(Keypair.from_seed_and_derivation_path(seed, path).pubkey())
+    if kind == "stellar":  # SEP-0005: SLIP-10 ed25519 (solders), the raw key as a G... strkey (stellar-sdk)
+        from stellar_sdk import StrKey
+        return StrKey.encode_ed25519_public_key(bytes(Keypair.from_seed_and_derivation_path(seed, path).pubkey()))
+    if kind in ("evm", "tron"):
+        Account.enable_unaudited_hdwallet_features()
+        eth = Account.from_mnemonic(MN, account_path=path).address
+        return eth if kind == "evm" else base58.b58encode_check(b"\x41" + bytes.fromhex(eth[2:])).decode()
+    pub = bip32.HDKey.from_seed(seed).derive(path).get_public_key()
+    if kind in ("bc", "ltc"):
+        return script.p2wpkh(pub).address({**EMBIT["main"], "bech32": kind})
+    if kind == "xrpl":
+        return base58.b58encode_check(b"\x00" + hash160(pub.sec()), alphabet=base58.XRP_ALPHABET).decode()
+    if kind == "cashaddr":
+        return _cashaddr_p2pkh(hash160(pub.sec()))
+    return eb58.encode_check(bytes.fromhex(kind) + hash160(pub.sec()))     # P2PKH with this version prefix
+
+
+def _cashaddr_p2pkh(h: bytes) -> str:
+    """Bitcoin Cash P2PKH CashAddr, written from bitcoincash.org spec/cashaddr.md alone (not stego_core/bch.py)."""
+    alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+    bits = "".join(f"{b:08b}" for b in b"\x00" + h) + "00"           # version byte 0 (P2PKH, 160 bits), padded
+    payload = [int(bits[i:i + 5], 2) for i in range(0, len(bits), 5)]
+    c = 1
+    for d in [ord(x) & 31 for x in "bitcoincash"] + [0] + payload + [0] * 8:
+        c0, c = c >> 35, ((c & 0x07FFFFFFFF) << 5) ^ d
+        for i, g in enumerate((0x98F2BC8E61, 0x79B76D99E2, 0xF33E5FB3C4, 0xAE2EABE2A8, 0x1E4F43E470)):
+            c ^= g if (c0 >> i) & 1 else 0
+    c ^= 1
+    return "bitcoincash:" + "".join(alphabet[v] for v in payload + [(c >> 5 * (7 - i)) & 31 for i in range(8)])
+
+
+# family: (address kind, deposit path for index {i}, hot path), as the recovery guide states them
+RECOVERY = {
+    "bitcoin": ("bc", "m/84'/0'/0'/0/{i}", "m/84'/0'/1'/0/0"),            # native segwit, bc1q
+    "litecoin": ("ltc", "m/84'/2'/0'/0/{i}", "m/84'/2'/1'/0/0"),          # native segwit, ltc1q
+    "dogecoin": ("1e", "m/44'/3'/0'/0/{i}", "m/44'/3'/1'/0/0"),           # legacy P2PKH, D…
+    "dash": ("4c", "m/44'/5'/0'/0/{i}", "m/44'/5'/1'/0/0"),               # P2PKH, X…
+    "zcash": ("1cb8", "m/44'/133'/0'/0/{i}", "m/44'/133'/1'/0/0"),        # transparent P2PKH, t1…
+    "bitcoincash": ("cashaddr", "m/44'/145'/0'/0/{i}", "m/44'/145'/1'/0/0"),  # CashAddr P2PKH, bitcoincash:q…
+    "evm": ("evm", "m/44'/60'/0'/0/{i}", "m/44'/60'/1'/0/0"),
+    "tron": ("tron", "m/44'/195'/0'/0/{i}", "m/44'/195'/1'/0/0"),
+    "solana": ("solana", "m/44'/501'/{i}'/0'", "m/44'/501'/2147483646'/0'"),
+    "xrpl": ("xrpl", None, "m/44'/144'/1'/0/0"),                          # one address; deposits use tags
+    "stellar": ("stellar", None, "m/44'/148'/0'"),                        # SEP-0005 account 0; deposits use memos
+    "ton": ("ton", None, "m/44'/607'/0'"),                                 # one v4R2 wallet; deposits use comments
+}
+
+
+@pytest.mark.parametrize("family", RECOVERY)
+def test_recovery_guide_paths_give_the_signers_addresses(w, family):
+    kind, dep, hot = RECOVERY[family]
+    assert hot_path(family) == hot and w.hot_key(family).path == hot
+    assert _recovery_address(kind, hot) == w.hot_key(family).address
+    if dep:
+        for i in (0, 1, 7, 1000):
+            assert deposit_path(family, i) == dep.format(i=i)
+            assert _recovery_address(kind, dep.format(i=i)) == w.deposit_key(family, i).address
+
+
+def test_recovery_helper_matches_published_vectors():
+    """The independent derivation itself, against known first addresses for the test phrase."""
+    assert _recovery_address("bc", "m/84'/0'/0'/0/0") == "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"   # BIP-84
+    assert _recovery_address("evm", "m/44'/60'/0'/0/0") == "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+    assert _recovery_address("solana", "m/44'/501'/0'/0'") == "HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk"
+    assert _recovery_address("tron", "m/44'/195'/0'/0/0") == "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"
+    assert _recovery_address("xrpl", "m/44'/144'/0'/0/0") == "rHsMGQEkVNJmpGWs8XUBoTBiAAbwxZN5v3"
+    # what Freighter / stellar-sdk (SEP-0005, m/44'/148'/0') show for the test phrase
+    from stellar_sdk import Keypair as XlmKeypair
+    assert _recovery_address("stellar", "m/44'/148'/0'") == XlmKeypair.from_mnemonic_phrase(MN).public_key \
+        == "GB3JDWCQJCWMJ3IILWIGDTQJJC5567PGVEVXSCVPEQOTDN64VJBDQBYX"
+    assert _recovery_address("ltc", "m/84'/2'/0'/0/0") == "ltc1qjmxnz78nmc8nq77wuxh25n2es7rzm5c2rkk4wh"
+    assert _recovery_address("1e", "m/44'/3'/0'/0/0") == "DBus3bamQjgJULBJtYXpEzDWQRwF5iwxgC"
+    # Bitcoin Cash: the spec's translation table (1BpEi6… is bitcoincash:qpm2…), then the test phrase's first address
+    assert _cashaddr_p2pkh(bytes.fromhex("76a04053bda0a88bda5177b86a15c3b29f559873")) == \
+        "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"
+    assert _recovery_address("cashaddr", "m/44'/145'/0'/0/0") == "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+    # Trust Wallet's wallet-core test vector (tests/interface/TWStoredKeyTests.cpp, UpdateAddressWithMnemonic)
+    assert _recovery_address("ton", "m/44'/607'/0'", "team engine square letter hero song dizzy scrub tornado "
+                             "fabric divert saddle") == "UQDSRYDMMez8BdcOuPEiaR6aJZpO6EjlIwmOBFn14mMbnRah"

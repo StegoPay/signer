@@ -1142,6 +1142,10 @@ jsonalias==0.1.1 \
     --hash=sha256:64f04d935397d579fc94509e1fcb6212f2d081235d9d6395bd10baedf760a769 \
     --hash=sha256:a56d2888e6397812c606156504e861e8ec00e188005af149f003c787db3d3f18
     # via solders
+mnemonic==0.21 \
+    --hash=sha256:1fe496356820984f45559b1540c80ff10de448368929b9c60a2b55744cc88acf \
+    --hash=sha256:72dc9de16ec5ef47287237b9b6943da11647a03fe7cf1f139fc3d7c4a7439288
+    # via stellar-sdk
 parsimonious==0.10.0 \
     --hash=sha256:8281600da180ec8ae35427a4ab4f7b82bfec1e3d1e52f80cb60ea82b9512501c \
     --hash=sha256:982ab435fabe86519b57f6b35610aa4e4e977e9f02a14353edf4bbc75369fc0f
@@ -1358,6 +1362,7 @@ pydantic==2.14.4 \
     # via
     #   eth-account
     #   eth-utils
+    #   stellar-sdk
 pydantic-core==2.50.5 \
     --hash=sha256:004c784d4642bd1112a9fa9a022543aa17793fd32004f7e903ee97df2086bad4 \
     --hash=sha256:00598ae680c6e4a17cda01910e49c0da8ce15610505e6c57cec3f15d83daef88 \
@@ -1527,12 +1532,16 @@ pynacl==1.6.2 \
     --hash=sha256:d29bfe37e20e015a7d8b23cfc8bd6aa7909c92a1b8f41ee416bbb3e79ef182b2 \
     --hash=sha256:fe9847ca47d287af41e82be1dd5e23023d3c31a951da134121ab02e42ac218c9
     # via
+    #   -r requirements-signer.in
     #   bip-utils
     #   pytoniq-core-fork
+    #   stellar-sdk
 pytoniq-core-fork==0.1.48 \
     --hash=sha256:248b0d0b2deffd6935599208ae587dc703fccf2756d735420e95804b5738177f \
     --hash=sha256:eeb22d5f3d9fb15daccc48df5b2faf53e45426503c51bf665b56138a6955ae4a
-    # via bip-utils
+    # via
+    #   -r requirements-signer.in
+    #   bip-utils
 pyyaml==6.0.5 \
     --hash=sha256:00c1e74dbc5ce2b78be70ec547d311b31b7598f8eb5b0375a5925431f7e6e71b \
     --hash=sha256:01bc28a0460b74fb5125d953cb8fcbccb5ecf56e8d8774d9f0f9e9e366181fb5 \
@@ -1729,7 +1738,14 @@ regex==2026.12.32 \
 requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0 \
     --hash=sha256:f288924cae4e29463698d6d60bc6a4da69c89185ad1e0bcc4104f584e960b9ed
-    # via pytoniq-core-fork
+    # via
+    #   pytoniq-core-fork
+    #   requests-sse
+    #   stellar-sdk
+requests-sse==0.5.3 \
+    --hash=sha256:107c63afb2a2292b422ab2504849f3adb54b4c884700646ebe9f6e4178ba375c \
+    --hash=sha256:dc3e053e22fdcf002ca1fbd1794967d42b82b24539f5b7fe0e807301dd4ef4ec
+    # via stellar-sdk
 rlp==5.0.0 \
     --hash=sha256:9525fb895d3a6540b7401eadd11c1b64740a5eccb82e543ac7e9735d319b0977 \
     --hash=sha256:ae8ac791160c160e270f9c7df76e68f4d42bb86a13726d807b9357c312d0bac4
@@ -1745,6 +1761,10 @@ solders==0.29.0 \
     --hash=sha256:9d2e011ff1d5f82a7de81d6eb89f54d002189f50ee48d4a15d7b51849e04b1c3 \
     --hash=sha256:c17098cab72a1c202ec4cc0ce3ecbff4296c9de97000e05944337ba5ddb681a8 \
     --hash=sha256:f36db7b43088866081b5d37ff62668551e30dd136b9ee58a5fb524fcd828082d
+    # via -r requirements-signer.in
+stellar-sdk==17.1.0 \
+    --hash=sha256:26e55ab00cd0e27cf891a751542b70965c7473b281c3039254be09b7144821a4 \
+    --hash=sha256:bb3d04110f5ac79778d435df14ce80d5a20a59c20a58ad11bf22015357c09e19
     # via -r requirements-signer.in
 toolz==1.2.0 \
     --hash=sha256:890f820b1cb8152785aaf9386d8707770110809035800985ca65cb24ce1120ef \
@@ -1776,6 +1796,7 @@ typing-extensions==4.16.0 \
     #   pydantic-core
     #   pytoniq-core-fork
     #   solders
+    #   stellar-sdk
     #   typing-inspection
     #   xrpl-py
 typing-inspection==0.4.5 \
@@ -2008,6 +2029,10 @@ x25519==0.0.2 \
     --hash=sha256:5c0833260a548bea9137a5a1b5c30334b751a59d148a62832df0c9e7b919ce99 \
     --hash=sha256:ed91d0aba7f4f4959ed8b37118c11d94f56d36c38bb6f2e6c20d0438d75b1556
     # via pytoniq-core-fork
+xdrlib3==0.1.1 \
+    --hash=sha256:175c0645f347c64e76bb374c2109480007eb2ff04ad08acfe885a130d2b0877d \
+    --hash=sha256:26697013af45afab6c6ff9a598fd04979cde83fa7215da059551b088aea88f34
+    # via stellar-sdk
 xrpl-py==5.2.2 \
     --hash=sha256:6f280e48d11a56b0789b95c5c5b1296232d6f2a1e6b6e0838afbfd5e6a53968b \
     --hash=sha256:eb92e13f0f74dfdb9eef5bc6d30ee9cddbe0e295c3be34fb6d674cb824d2c9ba

@@ -1,4 +1,4 @@
-"""Bitcoin / Litecoin / Dogecoin / Dash signing from PSBTs.
+"""Bitcoin / Litecoin / Dogecoin / Dash / Bitcoin Cash signing from PSBTs.
 
 The PSBT comes from the engine, which we don't trust. So for every input:
 - the full previous transaction (non_witness_utxo) must be present and hash to the prevout txid;
@@ -7,6 +7,9 @@ The PSBT comes from the engine, which we don't trust. So for every input:
 - the derivation path the engine named must be a deposit or hot path, and the key derived from
   it must be the one the previous output pays to.
 Then every output is decoded to an address here, and the fee is inputs - outputs.
+
+Bitcoin Cash signs SIGHASH_ALL|SIGHASH_FORKID (0x41) over its own digest (stego_core/bch.py); a Bitcoin-style
+signature is invalid there. Outputs show as CashAddr.
 """
 
 from embit import ec
@@ -14,6 +17,7 @@ from embit.psbt import PSBT
 from embit.script import Script, Witness, p2pkh, p2wpkh
 from embit.transaction import SIGHASH, Transaction
 
+from stego_core import bch
 from stego_core.assets import NETWORKS
 from stego_core.keys import Wallet
 from stego_core.utxo import PARAMS, address_for_script
@@ -30,7 +34,7 @@ def _push(b: bytes) -> bytes:
 
 class UtxoSigner(NetworkSigner):
     family = "utxo"
-    networks = ("bitcoin", "litecoin", "dogecoin", "dash")
+    networks = ("bitcoin", "litecoin", "dogecoin", "dash", "bitcoincash")
 
     def _load(self, network: str, tx: dict, wallet: Wallet):
         try:
@@ -95,13 +99,21 @@ class UtxoSigner(NetworkSigner):
         return Inspection(transfers, int(fee), paths)
 
     def sign(self, network: str, kind: str, tx: dict, wallet: Wallet, inspection: Inspection) -> dict:
-        psbt, keys, _ = self._load(network, tx, wallet)
+        psbt, keys, utxos = self._load(network, tx, wallet)
         segwit = PARAMS[network]["segwit"]
+        forkid = PARAMS[network].get("forkid", False)
         final = Transaction.parse(psbt.tx.serialize())
         for i, kp in enumerate(keys):
             priv = ec.PrivateKey(kp.private_key)
-            h = psbt.sighash(i, SIGHASH.ALL)
-            sig = priv.sign(h).serialize() + bytes([SIGHASH.ALL])
+            if forkid:
+                # the amount and script come from the previous transaction _load checked against its txid
+                der = priv.sign(bch.sighash(final, i, utxos[i].script_pubkey.data, utxos[i].value)).serialize()
+                if not bch.ecdsa_sig_ok_length(der):
+                    raise Refuse(f"input {i}: this signature would be read as Schnorr; can't sign this transaction")
+                sig = der + bytes([bch.SIGHASH_ALL_FORKID])
+            else:
+                h = psbt.sighash(i, SIGHASH.ALL)
+                sig = priv.sign(h).serialize() + bytes([SIGHASH.ALL])
             sec = priv.get_public_key().sec()
             if segwit:
                 final.vin[i].witness = Witness([sig, sec])

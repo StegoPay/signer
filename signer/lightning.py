@@ -61,6 +61,7 @@ class LightningWallet:
         self._sdk = None
         self.chain = "bitcoin" if network == "mainnet" else network   # what its invoices say (stego_core.lightning)
         self.changed = threading.Event()   # set when the SDK reports a payment: report soon
+        self.exit_changed = threading.Event()   # set when the SDK's exit data changed: back it up (signer/ln_backup.py)
 
     # ------------------------------------------------------------------ lifecycle
     def _call(self, coro, timeout: float = CALL_TIMEOUT):
@@ -87,6 +88,8 @@ class LightningWallet:
                 if isinstance(event, (b.SdkEvent.PAYMENT_SUCCEEDED, b.SdkEvent.PAYMENT_FAILED,
                                       b.SdkEvent.PAYMENT_PENDING, b.SdkEvent.SYNCED)):
                     wallet.changed.set()
+                elif isinstance(event, b.SdkEvent.UNILATERAL_EXIT_STATE_CHANGED):
+                    wallet.exit_changed.set()
         self._call(self._sdk.add_event_listener(listener=_Listener()))
 
     def stop(self) -> None:
@@ -127,6 +130,20 @@ class LightningWallet:
             log.info("no payment %s: %s", payment_id, e)
             return None
         return self._report(r.payment)
+
+    # ------------------------------------------------------------------ exit state (unilateral exit data)
+    def export_exit_state(self) -> str:
+        """Every leaf with the pre-signed transactions that exit it without the Spark operators: what the 24 words
+        alone can't rebuild once the operators are gone. Opaque to us; sensitive (balance and history)."""
+        return self._call(self._sdk.export_unilateral_exit_state()).exit_state
+
+    def import_exit_state(self, exit_state: str) -> dict:
+        """Merge an exported exit state back in. Works with the operators unreachable; never loses data the wallet
+        already has (SDK 0.32.0, import_unilateral_exit_state)."""
+        r = self._call(self._sdk.import_unilateral_exit_state(
+            request=self.b.ImportUnilateralExitStateRequest(exit_state=exit_state)))
+        return {"imported_leaves": int(r.imported_leaves), "skipped_foreign_leaves": int(r.skipped_foreign_leaves),
+                "skipped_conflicting_leaves": int(r.skipped_conflicting_leaves), "skipped_chains": int(r.skipped_chains)}
 
     # ------------------------------------------------------------------ receiving
     def create_invoice(self, amount_sats: int | None, description: str | None, description_hash: str | None,

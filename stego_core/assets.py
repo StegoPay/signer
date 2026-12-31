@@ -7,15 +7,19 @@ on chain); run it after editing this file.
 from dataclasses import dataclass, field
 
 # Key families: every network in a family shares derivation paths and addresses.
-FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl", "dash", "zcash")
+FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl", "dash", "zcash", "bitcoincash", "stellar",
+            "ton")
+# One hot address per account; each customer is told the hot address plus a number (destination_tag): the XRP
+# destination tag, the Stellar memo (MEMO_ID) or the TON comment. Nothing to sweep.
+TAG_FAMILIES = ("xrpl", "stellar", "ton")
 
 
 @dataclass(frozen=True)
 class Network:
     id: str
     family: str
-    kind: str  # utxo | evm | tron | solana | xrpl | lightning
-    confirmations: int  # default before deposit.confirmed (solana/xrpl: finalized/validated)
+    kind: str  # utxo | evm | tron | solana | xrpl | stellar | ton | lightning
+    confirmations: int  # default before deposit.confirmed (solana/xrpl/stellar: finalized/validated/closed)
     chain_id: int | None = None
     native_asset: str = ""
     poa: bool = False  # EVM chains that need the POA extraData middleware
@@ -49,6 +53,10 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     Network("dogecoin", "dogecoin", "utxo", 20, native_asset="DOGE"),
     Network("dash", "dash", "utxo", 2, native_asset="DASH", default_on=False),
     Network("zcash", "zcash", "utxo", 10, native_asset="ZEC", default_on=False),
+    # 10-minute blocks on about 0.4% of Bitcoin's hashrate (3.4 EH/s vs 914 EH/s, blockchair 2026-12-31): 6 blocks,
+    # about an hour, so a reorg costs an attacker roughly 7 blocks of rewards. Merchants can ask for more.
+    Network("bitcoincash", "bitcoincash", "utxo", 6, native_asset="BCH", default_on=False,
+            signer_feature="net_bitcoincash"),
     Network("ethereum", "evm", "evm", 12, chain_id=1, native_asset="ETH"),
     Network("base", "evm", "evm", 20, chain_id=8453, native_asset="ETH-BASE"),
     Network("arbitrum", "evm", "evm", 20, chain_id=42161, native_asset="ETH-ARB"),
@@ -63,6 +71,12 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     Network("tron", "tron", "tron", 19, native_asset="TRX"),
     Network("solana", "solana", "solana", 0, native_asset="SOL"),
     Network("xrpl", "xrpl", "xrpl", 0, native_asset="XRP"),
+    # Stellar (2027-01, signer 1.6.0): one hot account, deposits carry a MEMO_ID. A closed ledger is final (SCP has no
+    # reorgs). Offered to a live account only while its signer reports net_stellar.
+    Network("stellar", "stellar", "stellar", 0, native_asset="XLM", default_on=False, signer_feature="net_stellar"),
+    # TON: final once a masterchain block holds the transaction (about a second); toncenter's index serves only
+    # those. Live for an account once its signer sends a TON wallet and reports net_ton (max_fee.ton in policy).
+    Network("ton", "ton", "ton", 0, native_asset="GRAM", default_on=False, signer_feature="net_ton"),
     # Bitcoin over Lightning: the merchant's signer runs the wallet (Breez SDK on Spark) and reports payments,
     # final as soon as they settle. Nothing to scan or sweep. On for an account once its signer runs Lightning.
     Network("lightning", "lightning", "lightning", 0, native_asset="BTC-LN", default_on=False),
@@ -70,7 +84,8 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
 
 V2 = "assets_v2"
 # The first signer version that reports each feature (for "update your signer" messages).
-SIGNER_FEATURE_SINCE = {"assets_v2": "1.5.0", "net_optimism": "1.5.0", "net_avalanche": "1.5.0", "net_linea": "1.5.0"}
+SIGNER_FEATURE_SINCE = {"assets_v2": "1.5.0", "net_optimism": "1.5.0", "net_avalanche": "1.5.0", "net_linea": "1.5.0",
+                        "net_bitcoincash": "1.6.0", "net_stellar": "1.6.0", "net_ton": "1.6.0"}
 
 ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("BTC", "bitcoin", "BTC", 8),
@@ -78,6 +93,7 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("DOGE", "dogecoin", "DOGE", 8),
     Asset("DASH", "dash", "DASH", 8),
     Asset("ZEC", "zcash", "ZEC", 8),
+    Asset("BCH", "bitcoincash", "BCH", 8),
     Asset("ETH", "ethereum", "ETH", 18),
     Asset("ETH-BASE", "base", "ETH", 18),
     Asset("ETH-ARB", "arbitrum", "ETH", 18),
@@ -112,6 +128,16 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("SOL", "solana", "SOL", 9),
     Asset("USDC-SOL", "solana", "USDC", 6, "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
     Asset("XRP", "xrpl", "XRP", 6),
+    # Stellar amounts have 7 decimals (stroops), USDC there too. The contract is CODE:ISSUER (SEP-11). Circle's issuer,
+    # from developers.circle.com/stablecoins/usdc-contract-addresses and centre.io/.well-known/stellar.toml, checked on
+    # Horizon 2026-12-31 (home_domain circle.com, 2.6M trustlines).
+    Asset("XLM", "stellar", "XLM", 7),
+    Asset("USDC-XLM", "stellar", "USDC", 7, "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"),
+    # Gram (ticker GRAM), formerly Toncoin (TON): ton.org/en/media, "Gram is the name of the token, GRAM its ticker"
+    Asset("GRAM", "ton", "GRAM", 9),
+    # Tether's jetton master, from tether.to/en/supported-protocols; checked on chain 2026-12-31 (toncenter
+    # jetton/masters: decimals 6, symbol USD₮, metadata uri tether.to/usdt-ton.json).
+    Asset("USDT-TON", "ton", "USDT", 6, "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe"),
     Asset("BTC-LN", "lightning", "BTC", 8),  # base unit: the satoshi, like BTC
 ]}
 

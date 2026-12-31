@@ -4,7 +4,7 @@ import logging
 import re
 import time
 
-from stego_core import auth, lightning as lnparse, zcash
+from stego_core import auth, lightning as lnparse, utxo as utxo_core, zcash
 from stego_core.assets import ASSETS, NETWORKS
 from stego_core.keys import Wallet, deposit_path, hot_path
 from signer.networks.base import Inspection, Refuse, signer_for
@@ -14,7 +14,7 @@ from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
 MAX_POOL_BATCH = 1000
-BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "dash", "zcash")   # one transaction can pay several people
+BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "dash", "zcash", "bitcoincash")   # one transaction can pay several people
 MAX_WITHDRAWAL_BATCH = 100
 LN_ASSET = "BTC-LN"
 LN_MAX_INVOICE_SATS = 10**8 * 10        # 10 BTC: far above any sane deposit; stops nonsense amounts
@@ -26,11 +26,16 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 def _same_address(network: str, a: str, b: str) -> bool:
     if NETWORKS[network].family == "evm":
         return a.lower() == b.lower()
+    if network == "ton":  # one account, several spellings (raw, bounceable EQ..., non-bounceable UQ...)
+        from stego_core import ton
+        return ton.same(a, b)
     if network == "zcash":  # a tex address (ZIP 320) pays the same script as its t1 address
         try:
             return zcash.script_for_address(a) == zcash.script_for_address(b)
         except ValueError:
             return False
+    if network == "bitcoincash":  # CashAddr: with or without the prefix, upper case, or token-aware: one script
+        return utxo_core.same_destination(network, a, b)
     return a == b
 
 
@@ -201,6 +206,17 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
             spends.append((asset_id, amount))
         wkey = f"{wk}:{w['withdrawal_id']}"
         _check_unsigned(wkey, w, journal)
+
+    elif kind == "trustline":
+        # Stellar: the hot account trusts a listed asset (USDC) so it can receive it. Moves nothing; costs a fee and
+        # locks 0.5 XLM of reserve. The network signer allows only change_trust at the largest limit.
+        if insp.signing_paths != [hp] or insp.transfers:
+            raise Refuse("a trustline is signed by the hot wallet and moves nothing")
+        asset_id = insp.extra.get("trust")
+        if asset_id not in ASSETS or ASSETS[asset_id].network != network:
+            raise Refuse("trustline for an asset not on this network")
+        if not policy.asset_allowed(asset_id):
+            raise Refuse(f"{asset_id} is not in allowed_assets")
 
     elif kind == "withdrawal_batch":
         # Several withdrawals paid by one transaction. Every one must pass on its own, and nothing else may be paid.

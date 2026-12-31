@@ -4,14 +4,20 @@ Engine side: derive deposit addresses from the account xpub the signer exported.
 Signer side: derive private keys from the seed.
 """
 
+import hashlib
+import hmac
+import logging
 from dataclasses import dataclass
 
-from bip_utils import (Bip32Slip10Secp256k1, Bip39MnemonicGenerator, Bip39MnemonicValidator,
+from bip_utils import (Bip32Slip10Ed25519, Bip32Slip10Secp256k1, Bip39MnemonicGenerator, Bip39MnemonicValidator,
                        Bip39SeedGenerator, Bip39WordsNum, Bip44, Bip44Changes, Bip44Coins, Bip44Levels, Bip84,
                        Bip84Coins)
 
 HOT_ACCOUNT = 1
 SOL_HOT_ACCOUNT = 2147483646
+# Stellar: SEP-0005, ed25519 at m/44'/148'/{account}'. There are no deposit addresses (memos instead), so the hot
+# key is account 0: the first account Freighter and other SEP-0005 wallets show for the recovery phrase.
+XLM_HOT_ACCOUNT = 0
 
 # family -> (bip class, coin enum, purpose path text)
 _SECP = {
@@ -20,6 +26,7 @@ _SECP = {
     "dogecoin": (Bip44, Bip44Coins.DOGECOIN, "m/44'/3'"),
     "dash": (Bip44, Bip44Coins.DASH, "m/44'/5'"),
     "zcash": (Bip44, Bip44Coins.ZCASH, "m/44'/133'"),
+    "bitcoincash": (Bip44, Bip44Coins.BITCOIN_CASH, "m/44'/145'"),   # CashAddr P2PKH; Electron Cash's default path
     "evm": (Bip44, Bip44Coins.ETHEREUM, "m/44'/60'"),
     "tron": (Bip44, Bip44Coins.TRON, "m/44'/195'"),
     "xrpl": (Bip44, Bip44Coins.RIPPLE, "m/44'/144'"),
@@ -27,11 +34,31 @@ _SECP = {
 XPUB_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron")
 # Families added after launch. Signers that predate them don't send their keys, so they are never
 # required: an account gets them when a newer signer registers or says hello.
-OPTIONAL_FAMILIES = ("dash", "zcash")
+OPTIONAL_FAMILIES = ("dash", "zcash", "bitcoincash")
+# The same, for families that have only a hot address (no xpub): one account, deposits carry a memo / comment.
+OPTIONAL_HOT_ONLY = ("stellar", "ton")
+# One hot address and no xpub: deposits go to it with a tag (XRP destination tag, Stellar memo, TON comment).
+HOT_ONLY_FAMILIES = ("xrpl",) + OPTIONAL_HOT_ONLY
+# TON: SLIP-10 ed25519 at m/44'/607'/0', wallet v4R2. Tonkeeper, MyTonWallet and Trust Wallet derive this wallet
+# from a BIP-39 phrase (stego_core/ton.py).
+TON_PATH = "m/44'/607'/0'"
+log = logging.getLogger("cdp.keys")
+
+
+def ton_native_valid(mnemonic: str) -> bool:
+    """True if these words are also a valid TON-native mnemonic (ton-crypto mnemonicValidate, no password): about 1
+    BIP-39 phrase in 256. Tonkeeper reads such a phrase the TON-native way and would show a different wallet."""
+    entropy = hmac.new(mnemonic.encode(), b"", hashlib.sha512).digest()
+    return hashlib.pbkdf2_hmac("sha512", entropy, b"TON seed version", 100000 // 256, 64)[0] == 0
 
 
 def new_mnemonic() -> str:
-    return str(Bip39MnemonicGenerator().FromWordsNumber(Bip39WordsNum.WORDS_NUM_24))
+    # Drawn again while the words would also read as a TON-native phrase, so every TON wallet app restores the
+    # same TON wallet from them. That gives up about 0.006 bits of the 256.
+    while True:
+        m = str(Bip39MnemonicGenerator().FromWordsNumber(Bip39WordsNum.WORDS_NUM_24))
+        if not ton_native_valid(m):
+            return m
 
 
 def valid_mnemonic(m: str) -> bool:
@@ -44,14 +71,18 @@ def valid_mnemonic(m: str) -> bool:
 def deposit_path(family: str, index: int) -> str:
     if family == "solana":
         return f"m/44'/501'/{index}'/0'"
-    if family == "xrpl":
-        raise ValueError("xrpl uses the hot address with a destination tag")
+    if family in HOT_ONLY_FAMILIES:
+        raise ValueError(f"{family} uses the hot address with a destination tag / memo / comment")
     return f"{_SECP[family][2]}/0'/0/{index}"
 
 
 def hot_path(family: str) -> str:
     if family == "solana":
         return f"m/44'/501'/{SOL_HOT_ACCOUNT}'/0'"
+    if family == "stellar":
+        return f"m/44'/148'/{XLM_HOT_ACCOUNT}'"
+    if family == "ton":
+        return TON_PATH
     return f"{_SECP[family][2]}/{HOT_ACCOUNT}'/0/0"
 
 
@@ -77,7 +108,7 @@ def address_from_xpub(family: str, xpub: str, index: int) -> str:
 class KeyPair:
     path: str
     address: str
-    private_key: bytes  # raw 32 bytes (secp256k1) or ed25519 seed (solana)
+    private_key: bytes  # raw 32 bytes (secp256k1) or ed25519 seed (solana, stellar)
     public_key: bytes
 
 
@@ -92,6 +123,9 @@ class Wallet:
     def _secp_account(self, family: str, account: int):
         cls, coin, _ = _SECP[family]
         return cls.FromSeed(self._seed, coin).Purpose().Coin().Account(account)
+
+    def _xlm(self, account: int):
+        return Bip44.FromSeed(self._seed, Bip44Coins.STELLAR).Purpose().Coin().Account(account)
 
     def _sol(self, account: int):
         return (Bip44.FromSeed(self._seed, Bip44Coins.SOLANA).Purpose().Coin()
@@ -112,9 +146,19 @@ class Wallet:
         node = self._secp_account(family, 0).Change(Bip44Changes.CHAIN_EXT).AddressIndex(index)
         return self._pair(deposit_path(family, index), node)
 
+    def _ton(self) -> KeyPair:
+        from stego_core import ton
+        node = Bip32Slip10Ed25519.FromSeed(self._seed).DerivePath(TON_PATH)
+        pub = node.PublicKey().RawCompressed().ToBytes()[1:]  # ed25519: drop bip_utils' 0x00 prefix
+        return KeyPair(TON_PATH, ton.friendly(ton.wallet_address(pub)), node.PrivateKey().Raw().ToBytes(), pub)
+
     def hot_key(self, family: str) -> KeyPair:
+        if family == "ton":
+            return self._ton()
         if family == "solana":
             return self._pair(hot_path(family), self._sol(SOL_HOT_ACCOUNT))
+        if family == "stellar":
+            return self._pair(hot_path(family), self._xlm(XLM_HOT_ACCOUNT))
         node = self._secp_account(family, HOT_ACCOUNT).Change(Bip44Changes.CHAIN_EXT).AddressIndex(0)
         return self._pair(hot_path(family), node)
 
@@ -122,6 +166,8 @@ class Wallet:
         """Private key for a path the engine named; only deposit/hot paths are allowed."""
         if path == hot_path(family):
             return self.hot_key(family)
+        if family == "stellar":
+            raise ValueError(f"path {path!r} is not the stellar hot path")
         prefix = deposit_path(family, 0)[:-1]
         if family == "solana":
             parts = path.split("/")
@@ -134,13 +180,18 @@ class Wallet:
 
     def export(self) -> dict:
         """What the merchant sends us at registration (public data only)."""
+        hot = {}
+        for f in ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl") + OPTIONAL_FAMILIES + OPTIONAL_HOT_ONLY:
+            try:
+                hot[f] = self.hot_key(f).address
+            except ImportError as e:  # a signer built without TON's library: it just doesn't offer TON
+                log.warning("no %s keys: %s", f, e)
         return {
             "xpubs": {f: self.account_xpub(f) for f in XPUB_FAMILIES + OPTIONAL_FAMILIES},
-            "hot_addresses": {f: self.hot_key(f).address for f in
-                              ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl")
-                              + OPTIONAL_FAMILIES},
+            "hot_addresses": hot,
         }
 
 
 __all__ = ["Wallet", "KeyPair", "address_from_xpub", "deposit_path", "hot_path", "new_mnemonic",
-           "valid_mnemonic", "XPUB_FAMILIES", "OPTIONAL_FAMILIES", "Bip32Slip10Secp256k1"]
+           "valid_mnemonic", "ton_native_valid", "XPUB_FAMILIES", "OPTIONAL_FAMILIES", "OPTIONAL_HOT_ONLY",
+           "HOT_ONLY_FAMILIES", "Bip32Slip10Secp256k1"]

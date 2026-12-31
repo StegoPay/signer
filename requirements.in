@@ -9,11 +9,14 @@ httpx
 pyyaml
 cryptography
 bip_utils
+pytoniq-core-fork==0.1.48  # TON cells/BOCs (stego_core/ton.py); bip_utils' own fork of pytoniq-core, so one module
+PyNaCl==1.6.2             # ed25519 for TON (already pulled in by bip_utils)
 embit
 eth-account
 rlp
 solders
 xrpl-py
+stellar-sdk==17.1.0  # Stellar: decodes and signs the hot account's transactions
 tronpy
 base58
 breez-sdk-spark==0.32.0   # Lightning (on only with BREEZ_API_KEY); Linux wheels need glibc 2.31+
