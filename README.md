@@ -33,12 +33,39 @@ your server                                  StegoPay API (hosted)
   `allowed_assets`, its caps under `withdrawals`, and `max_fee.lightning` (sats per payment). Each payout is recorded
   before it is paid and is paid under a fixed idempotency key, so a retry or a restart never pays it twice. No channels
   or liquidity to manage. Without the key, nothing changes.
+- **Lightning exit backup** (next release). The 24 words restore the Lightning wallet while the Spark network runs.
+  Leaving without Spark's operators (a unilateral exit) also needs the wallet's pre-signed exit transactions, which
+  live only in its storage. The signer keeps an encrypted copy of them in the data folder as `ln-exit-backup-….json`,
+  updated when they change. It is encrypted with a key made from your 24 words, so only you can read it. Set
+  `CDP_LN_BACKUP_DIR` to a folder you mount from somewhere else (a second disk, a synced folder) to get a second copy
+  there: for example add `-v /mnt/backup:/backup` to `docker run` and `CDP_LN_BACKUP_DIR=/backup` to `signer.env`.
+  It is never sent anywhere. `signer ln-decrypt` turns it back into the file Breez's own CLI imports for the
+  exit.
 - **More EVM coins** (since 1.5): USDC on Polygon and Arbitrum, USDT on Arbitrum, EURC (Ethereum, Base), DAI and PYUSD
   (Ethereum), and three more networks with their coin and stablecoins: Optimism (ETH, USDC, USDT), Avalanche C-Chain
   (AVAX, USDC, USDT) and Linea (ETH, USDC). The same EVM keys and addresses; nothing new to back up. An existing signer
   tells StegoPay it can take them once updated. To take the new networks, add their lines under `max_fee`,
   `max_fee_per_24h` and `gas_topup` (see `signer/default_policy.py`), and to pay out any new coin, add it to
   `allowed_assets` with caps under `withdrawals`. Until then StegoPay doesn't offer them for your account.
+- **Bitcoin Cash** (since 1.6): BCH on its own keys (`m/44'/145'`, Electron Cash's path), CashAddr addresses
+  (`bitcoincash:q...`), signed with SIGHASH_FORKID. An existing signer adds its public keys when it next connects.
+  Payouts go to CashAddr addresses only: a legacy `1...` address is refused, because it is the same text as a Bitcoin
+  address. To take BCH, add `bitcoincash` under `max_fee` and `max_fee_per_24h`, and to pay it out, add `BCH` to
+  `allowed_assets` with caps under `withdrawals` (see `signer/default_policy.py`). Until then StegoPay doesn't offer
+  it for your account.
+- **Stellar** (since 1.6): XLM and Circle's USDC. One hot account (SEP-0005, `m/44'/148'/0'`: the first account
+  Freighter shows for your recovery phrase); customers add a memo. Fund the account with at least 2 XLM: 1 XLM is the
+  network's minimum balance and 0.5 XLM the reserve for the USDC trustline, which the signer adds once by itself (a
+  `trustline` job: change_trust for USDC at the largest limit, nothing else). To take it, add `stellar` under
+  `max_fee` and `max_fee_per_24h`, and `XLM` / `USDC-XLM` to `allowed_assets` with caps under `withdrawals`
+  (see `signer/default_policy.py`).
+- **TON** (Gram, formerly Toncoin, and USDT on TON). One TON wallet (v4R2, key at `m/44'/607'/0'` of the same 24 words; MyTonWallet,
+  Trust Wallet and Tonkeeper show the same wallet from them), so nothing new to back up. Deposits go to it with the
+  customer's number as the comment. Send it some Gram before the first payout: that payout also deploys the wallet. To
+  take TON, add `ton` under `max_fee` and `max_fee_per_24h` (a USDT payout counts the 0.05 GRAM it sends along for the
+  jetton fees, most of which comes back), and add `GRAM` and `USDT-TON` to `allowed_assets` with caps under `withdrawals`.
+  The signer only signs a single transfer from its own wallet: Gram, or USDT through its own USDT wallet, with at
+  most a numeric comment.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install
@@ -87,6 +114,8 @@ signer setup <token>   make keys, register them, write policy.yaml + engine.json
 signer run             connect and sign jobs (the container's default)
 signer show            print public keys and addresses
 signer init | import   manual setup (generate or restore a seed) for custom deployments
+signer ln-restore <file>        merge a Lightning exit backup into this signer's wallet (stop `run` first)
+signer ln-decrypt <file> <out>  write a Lightning exit backup's plain exit state, for Breez's CLI
 ```
 
 Data lives in `/data` (mount a volume): `seed.json`, `policy.yaml`, `engine.json`, the signing journal.

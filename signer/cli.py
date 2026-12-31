@@ -1,6 +1,10 @@
 """signer setup <token> | init | import | show | run   (data dir: $CDP_DATA_DIR, default /data)
 
-run            sign jobs. With BREEZ_API_KEY set it also runs a Lightning wallet made from the same recovery phrase.
+run            sign jobs. With BREEZ_API_KEY set it also runs a Lightning wallet made from the same recovery phrase,
+               and keeps an encrypted backup of its exit data in the data folder (and CDP_LN_BACKUP_DIR if set).
+
+ln-restore <backup file>          merge a Lightning exit backup into this signer's wallet (stop `run` first)
+ln-decrypt <backup file> <out>    write the backup's plain exit state, for Breez's own CLI
 
 setup <token>  self-serve: make keys here, register them with the engine, write policy.yaml and the
                engine config, then show the recovery phrase to the person at the terminal (once)."""
@@ -182,7 +186,67 @@ def cmd_run() -> int:
     mnemonic = store.load_seed(d, _seed_key())
     wallet = Wallet(mnemonic)
     ln = _lightning(mnemonic, d)
-    Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE)), ln=ln).run_forever()
+    backup = None
+    if ln:
+        from signer.ln_backup import ExitBackup
+        backup = ExitBackup(ln, mnemonic, d, os.environ.get("CDP_LN_BACKUP_DIR") or None)
+    Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE)), ln=ln,
+           backup=backup).run_forever()
+    return 0
+
+
+def cmd_ln_restore(argv: list[str]) -> int:
+    """Merge an exit backup into this signer's Lightning wallet: after rebuilding a signer from the 24 words when the
+    old data folder is gone, so the new wallet can exit those leaves even if the Spark operators later can't help.
+    The import itself needs no operators (SDK docs); whether the SDK connects while they are down is untested, so for
+    a real exit use `ln-decrypt` and Breez's CLI. Run it with `signer run` stopped (one wallet per storage folder)."""
+    from signer import ln_backup
+    if len(argv) != 2:
+        print("usage: signer ln-restore <backup file>", file=sys.stderr)
+        return 2
+    logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
+    d = _data_dir()
+    mnemonic = store.load_seed(d, _seed_key())
+    ln = _lightning(mnemonic, d)
+    if not ln:
+        print("Lightning isn't running: set BREEZ_API_KEY (the same as for `signer run`) and try again.",
+              file=sys.stderr)
+        return 1
+    try:
+        r = ln_backup.restore(argv[1], mnemonic, ln)
+    except (OSError, ln_backup.BackupError) as e:
+        print(f"Restore failed: {e}", file=sys.stderr)
+        return 1
+    finally:
+        ln.stop()
+    print(f"Restored the exit data of {r['imported_leaves']} leaves "
+          f"(skipped: {r['skipped_foreign_leaves']} not this wallet's, {r['skipped_conflicting_leaves']} conflicting, "
+          f"{r['skipped_chains']} where the wallet's own copy already works).")
+    return 0
+
+
+def cmd_ln_decrypt(argv: list[str]) -> int:
+    """Decrypt an exit backup to the plain exit state Breez's CLI imports. Needs only the seed, not Lightning."""
+    from signer import ln_backup
+    if len(argv) != 3:
+        print("usage: signer ln-decrypt <backup file> <output file>", file=sys.stderr)
+        return 2
+    src, out = argv[1], argv[2]
+    if os.path.exists(out):
+        print(f"{out} already exists; pick a new file name.", file=sys.stderr)
+        return 1
+    try:
+        with open(src) as f:
+            b = ln_backup.open_backup(f.read(), store.load_seed(_data_dir(), _seed_key()))
+    except (OSError, ln_backup.BackupError) as e:
+        print(f"Decrypt failed: {e}", file=sys.stderr)
+        return 1
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
+    with os.fdopen(fd, "w") as f:
+        f.write(b["exit_state"])
+    print(f"Wrote the exit state ({b['network']}, {b['leaves']} leaves) to {out}. It shows your Lightning balance and "
+          "history: delete it when done.\nIn Breez's CLI (same 24 words, same network): "
+          f"advanced import-unilateral-exit-state --input-file {out}")
     return 0
 
 
@@ -210,6 +274,10 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "setup":
         return cmd_setup(argv)
+    if argv and argv[0] == "ln-restore":
+        return cmd_ln_restore(argv)
+    if argv and argv[0] == "ln-decrypt":
+        return cmd_ln_decrypt(argv)
     cmds = {"init": cmd_init, "import": cmd_import, "show": cmd_show, "run": cmd_run}
     if not argv or argv[0] not in cmds:
         print(__doc__)

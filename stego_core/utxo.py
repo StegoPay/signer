@@ -4,7 +4,7 @@ from embit import base58, bech32
 from embit.script import Script
 from embit.transaction import Transaction
 
-from stego_core import zcash
+from stego_core import bch, zcash
 
 # ------------------------------------------------------------------ network parameters
 PARAMS = {
@@ -23,6 +23,12 @@ PARAMS = {
     "zcash": {"p2pkh": None, "p2sh": None, "bech32": None, "segwit": False, "dust": 5_000,
               "min_rate": 1.0, "max_rate": float(zcash.WEIGHT_RATIO_CAP), "max_fee": 100_000, "asset": "ZEC",
               "zip317": True},
+    # Bitcoin Cash (stego_core/bch.py): CashAddr only, signatures with SIGHASH_ALL|SIGHASH_FORKID (0x41). BCHN relays
+    # at 1 sat/byte (minrelaytxfee 1000 sat/kB; the default Fulcrum servers answer 0.00001 BCH/kB). Its dust limit is
+    # 546 sat for P2PKH and 576 for P2SH32 outputs (policy.cpp: 3 x (output + 148 bytes) at 1 sat/byte), so 1,000.
+    "bitcoincash": {"p2pkh": None, "p2sh": None, "bech32": None, "segwit": False, "dust": 1_000,
+                    "min_rate": 1.0, "max_rate": 10.0, "max_fee": 100_000, "asset": "BCH", "forkid": True,
+                    "tx_version": 2},
 }
 
 def script_for_address(network: str, address: str) -> Script:
@@ -30,6 +36,8 @@ def script_for_address(network: str, address: str) -> Script:
     p = PARAMS[network]
     if network == "zcash":
         return Script(zcash.script_for_address(address))
+    if network == "bitcoincash":
+        return Script(bch.script_for_address(address))
     if not isinstance(address, str) or not 20 <= len(address) <= 100:
         raise ValueError("bad address")
     hrp = p["bech32"]
@@ -63,6 +71,8 @@ def address_for_script(network: str, script: Script) -> str:
     p = PARAMS[network]
     if network == "zcash":
         return zcash.address_for_script(script.data)
+    if network == "bitcoincash":
+        return bch.address_for_script(script.data)
     t = script.script_type()
     d = script.data
     if t == "p2pkh":
@@ -74,6 +84,15 @@ def address_for_script(network: str, script: Script) -> str:
     if t == "p2tr" and network == "bitcoin":
         return bech32.encode(p["bech32"], 1, d[2:])
     raise ValueError(f"no address form for {t} on {network}")
+
+
+def same_destination(network: str, a: str, b: str) -> bool:
+    """Both addresses pay the same script (CashAddr has several spellings of one address: prefix or not, upper case,
+    token-aware). False if either isn't an address of this network."""
+    try:
+        return script_for_address(network, a).data == script_for_address(network, b).data
+    except (ValueError, TypeError):
+        return False
 
 
 def compute_txid(raw_hex: str) -> str:

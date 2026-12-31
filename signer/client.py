@@ -1,5 +1,6 @@
 """The signer's loop: hello, pull jobs, decide, post results. Outbound HTTPS only."""
 
+import importlib
 import logging
 import time
 
@@ -12,7 +13,7 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
 LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
 LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
@@ -26,17 +27,29 @@ def features(policy: Policy) -> list[str]:
     out += sorted({a.signer_feature for a in ASSETS.values() if a.signer_feature})
     for n in NETWORKS.values():
         if n.signer_feature and policy.fee_cap(n.id) >= 0 \
-                and (n.kind != "evm" or policy.topup_cap(n.id) >= 0):
+                and (n.kind != "evm" or policy.topup_cap(n.id) >= 0) \
+                and (n.kind == "evm" or _has_network_module(n.kind)):
             out.append(n.signer_feature)
     return out
 
 
+def _has_network_module(kind: str) -> bool:
+    """A new network needs its kind's network module and that module's library (stellar-sdk for Stellar) in this
+    build. By kind, not family: Bitcoin Cash (family bitcoincash) is signed by signer/networks/utxo.py."""
+    try:
+        importlib.import_module(f"signer.networks.{kind}")
+        return True
+    except ImportError:
+        return False
+
+
 class Signer:
     def __init__(self, engine_url: str, token: str, wallet: Wallet, policy: Policy, journal: Journal,
-                 client: httpx.Client | None = None, ln=None):
+                 client: httpx.Client | None = None, ln=None, backup=None):
         self.url = engine_url.rstrip("/")
         self.wallet, self.policy, self.journal = wallet, policy, journal
         self.ln = ln                  # signer/lightning.py LightningWallet, or None
+        self.backup = backup          # signer/ln_backup.py ExitBackup, or None
         self._ln_reported = 0.0
         self.http = client or httpx.Client(timeout=30)
         self.http.headers["Authorization"] = f"Bearer {token}"
@@ -103,6 +116,15 @@ class Signer:
         self._ln_reported = now
         return sent
 
+    def backup_lightning(self) -> None:
+        """Keep the encrypted exit-state backup current. Its trouble never stops signing."""
+        if not self.backup:
+            return
+        try:
+            self.backup.run()
+        except Exception as e:
+            log.warning("Lightning exit backup failed: %s", e)
+
     def run_forever(self, idle_sleep: float = 2.0) -> None:
         self.hello()
         log.info("connected to %s", self.url)
@@ -119,6 +141,7 @@ class Signer:
                     raise
                 except Exception as e:  # Lightning trouble must not stop on-chain signing
                     log.warning("Lightning report failed: %s", e)
+                self.backup_lightning()
                 if done == 0:
                     if self.ln:
                         self.ln.changed.wait(idle_sleep)   # a payment arriving wakes the loop at once
