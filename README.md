@@ -76,20 +76,41 @@ From your StegoPay dashboard, **Get started → Go live** gives a one-line comma
 curl -fsSL <your StegoPay API URL>/install.sh | sh -s -- <setup token>
 ```
 
-It pulls one exact signer image, `ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest>`, checks its signature if
-[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) is installed, runs `signer setup` (makes the
-keys, registers the public keys, writes `policy.yaml`, shows your 24-word recovery phrase **once**) and starts the
-signer under Docker. Read `install.sh` first if you like: it's short. Check that the digest it uses is the one on this
-version's [release page](https://github.com/StegoPay/signer/releases): see [SECURITY.md](SECURITY.md#checking-a-signer-image).
+It checks the signature of one exact signer image, `ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest>`, then pulls it,
+runs `signer setup` (makes the keys, registers the public keys, writes `policy.yaml`, shows your 24-word recovery
+phrase **once**) and starts the signer under Docker. Read `install.sh` first if you like: it's short.
+
+The signature check always runs, before anything is pulled. It uses
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) if it's installed, and otherwise Sigstore's own
+cosign image (`ghcr.io/sigstore/cosign/cosign`, pinned by digest) in Docker. Either way the server needs to reach
+`ghcr.io` and Sigstore (`*.sigstore.dev`). If the check fails or can't run, the installer stops without pulling or
+running the signer. The only way past it is to set `STEGOPAY_SKIP_VERIFY=1` yourself
+(`curl -fsSL … | STEGOPAY_SKIP_VERIFY=1 sh -s -- …`), and the installer then warns that the image is not being checked.
+Do that only if you've checked the image yourself: see [SECURITY.md](SECURITY.md#checking-a-signer-image).
+
+### Install from GitHub instead
+
+From 1.6.2 on, each [release](https://github.com/StegoPay/signer/releases) has `install.sh` attached, with its sha256
+in the release notes and in `install.sh.sha256`. It is the same file, byte for byte, that StegoPay's API serves for
+that version, so you don't have to take it from StegoPay's server:
+
+```bash
+curl -fsSLO https://github.com/StegoPay/signer/releases/download/vX.Y.Z/install.sh
+echo '<sha256 from the release notes>  install.sh' | sha256sum -c -
+sh install.sh <setup token>
+```
+
+The setup token comes from your dashboard and is only ever a command-line argument; it is never part of the file.
 
 Write the recovery phrase on paper. It's the only backup of your funds. Never paste it into a website,
 chat or AI agent.
 
 ### Update
 
-Your keys, limits and history are in the data folder, so updating only replaces the container. Take the image and
-the tag from the version's [release page](https://github.com/StegoPay/signer/releases), check it, then swap the
-container:
+Your keys, limits and history are in the data folder, so updating only replaces the container.
+`curl -fsSL <your StegoPay API URL>/install.sh | sh -s -- update`, or `sh install.sh update` with the release's
+`install.sh`, checks the signature the same way and then swaps the container. By hand: take the image and the tag
+from the version's [release page](https://github.com/StegoPay/signer/releases), check it, then swap the container:
 
 ```bash
 IMAGE='ghcr.io/stegopay/signer:X.Y.Z@sha256:<digest from the release page>'

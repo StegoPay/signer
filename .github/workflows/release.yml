@@ -3,7 +3,9 @@
 #   2. sign the pushed digest with Sigstore cosign, keyless: the signature is tied to this workflow file at this tag
 #      through GitHub's OIDC token, so nobody can make one without pushing a tag to this repository;
 #   3. record a build-provenance attestation for the digest (gh attestation verify);
-#   4. create the GitHub release, whose notes give the digest and the exact command to check it.
+#   4. render install.sh for this digest (the exact bytes api.stegopay.com serves once the engine pins this version);
+#   5. create the GitHub release, whose notes give the digest, the command to check it and install.sh's sha256, with
+#      install.sh and install.sh.sha256 attached.
 #
 # Every action is pinned to a full commit SHA, with its version in the comment. To bump one, take the commit of the
 # new release tag:  gh api repos/<owner>/<action>/commits/<tag> --jq .sha
@@ -95,6 +97,23 @@ jobs:
           # signatures above
           push-to-registry: false
 
+      - name: Render the installer for this release
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The same template and renderer (stego_core/installer.py) as the engine, so with this digest pinned the
+          # engine serves these exact bytes at https://api.stegopay.com/install.sh. Standard library only, and the
+          # setup token is not an input: merchants pass it on the command line.
+          REF="$IMAGE:${TAG#v}@$DIGEST"
+          python3 -m stego_core.installer --image "$REF" --engine https://api.stegopay.com > install.sh
+          # the identity in the script must be the one this workflow just signed with and checked
+          grep -qxF "SIGNER_IDENTITY=\"$IDENTITY\"" install.sh
+          grep -qxF "IMAGE=\"$REF\"" install.sh
+          sh -n install.sh
+          sha256sum install.sh > install.sh.sha256
+          cat install.sh.sha256
+
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,6 +123,7 @@ jobs:
         run: |
           VERSION="${TAG#v}"
           REF="$IMAGE:$VERSION@$DIGEST"
+          INSTALL_SHA="$(cut -d ' ' -f 1 install.sh.sha256)"
           cat > notes.md <<EOF
           ## Image
 
@@ -127,8 +147,32 @@ jobs:
 
           ## Install or update
 
-          New signer: the one-line command in your StegoPay dashboard installs this digest. To update a running one
-          (keys and limits stay in the data folder):
+          New signer: the one-line command in your StegoPay dashboard installs this digest. It checks the signature
+          above first and stops if it can't: with cosign if it's installed, else with Sigstore's cosign image in Docker.
+
+          ### Install from GitHub instead
+
+          \`install.sh\` below is the installer for this version. Once StegoPay's API pins this version it serves the
+          same bytes at https://api.stegopay.com/install.sh. Its sha256:
+
+          \`\`\`
+          $INSTALL_SHA  install.sh
+          \`\`\`
+
+          To install from this page, download it, check it against the sha256 above, then run it with the setup token
+          from your dashboard (the token is a command-line argument, never part of the file):
+
+          \`\`\`
+          curl -fsSLO https://github.com/$REPO/releases/download/$TAG/install.sh
+          echo '$INSTALL_SHA  install.sh' | sha256sum -c -
+          sh install.sh <setup token>
+          \`\`\`
+
+          Update a running signer the same way with \`sh install.sh update\`.
+
+          ### Update by hand
+
+          Keys and limits stay in the data folder:
 
           \`\`\`
           docker pull '$REF' && docker rm -f stegopay-signer && docker run -d --name stegopay-signer --restart unless-stopped --env-file ~/stegopay-signer/signer.env -v ~/stegopay-signer/data:/data '$REF' run
@@ -139,6 +183,7 @@ jobs:
           EOF
           if gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
             gh release edit "$TAG" --repo "$REPO" --notes-file notes.md
+            gh release upload "$TAG" --repo "$REPO" install.sh install.sh.sha256 --clobber
           else
-            gh release create "$TAG" --repo "$REPO" --verify-tag --title "Signer $VERSION" --notes-file notes.md
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "Signer $VERSION" --notes-file notes.md install.sh install.sh.sha256
           fi
