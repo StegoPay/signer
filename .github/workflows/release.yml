@@ -73,16 +73,20 @@ jobs:
         run: |
           # Sign the digest, never a tag. Twice: once as a Sigstore bundle (what cosign 3 looks for) and once in the
           # older .sig format, so merchants with cosign 2 can check it too.
-          cosign sign --yes "$IMAGE@$DIGEST"
-          cosign sign --yes --new-bundle-format=false --use-signing-config=false "$IMAGE@$DIGEST"
+          # ghcr can answer 404 for a digest for a few seconds after the push, so each step retries with a back-off.
+          retry() { for i in 1 2 3 4 5 6; do "$@" && return 0; [ "$i" = 6 ] && return 1; sleep $((i * 10)); done; }
+          retry cosign sign --yes "$IMAGE@$DIGEST"
+          retry cosign sign --yes --new-bundle-format=false --use-signing-config=false "$IMAGE@$DIGEST"
       - name: Check the signature the way merchants will
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           TAG: ${{ github.ref_name }}
         run: |
           REF="$IMAGE:${TAG#v}@$DIGEST"
-          cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$REF" > /dev/null
-          cosign verify --new-bundle-format=false --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$REF" > /dev/null
+          # a fresh signature can take a few seconds to show up on ghcr: retry before calling it missing
+          retry() { for i in 1 2 3 4 5 6; do "$@" && return 0; [ "$i" = 6 ] && return 1; sleep $((i * 10)); done; }
+          retry cosign verify --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$REF" > /dev/null
+          retry cosign verify --new-bundle-format=false --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$REF" > /dev/null
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
