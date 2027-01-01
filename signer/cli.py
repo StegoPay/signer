@@ -7,7 +7,16 @@ ln-restore <backup file>          merge a Lightning exit backup into this signer
 ln-decrypt <backup file> <out>    write the backup's plain exit state, for Breez's own CLI
 
 setup <token>  self-serve: make keys here, register them with the engine, write policy.yaml and the
-               engine config, then show the recovery phrase to the person at the terminal (once)."""
+               engine config, then show the recovery phrase to the person at the terminal (once).
+
+import-keys --label L [--file F] [--dry-run] [--list]
+               add existing deposit keys (JSON Lines on stdin or in F, never on the command line) to
+               imported-keys.enc, encrypted with CDP_SEED_KEY. Each key must make the address given with it.
+               Run it without a terminal: <export> | docker exec -i stegopay-signer signer import-keys --label L
+keys list [--network N]     the imported addresses (public) and their digest
+keys backup <dir>           copy the encrypted imported-keys file + a public manifest into <dir>. The recovery
+                            phrase does NOT cover imported keys: keep this backup, and CDP_SEED_KEY apart from it.
+keys restore <file>         merge a backup into this signer's imported keys (needs the same CDP_SEED_KEY)"""
 
 import getpass
 import json
@@ -167,6 +176,129 @@ def cmd_setup(argv: list[str]) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ imported keys
+_LABEL_OK = set("abcdefghijklmnopqrstuvwxyz0123456789:._-")
+
+
+def _refuse(msg: str, code: int = 1) -> int:
+    print(msg, file=sys.stderr)
+    return code
+
+
+def _import_args(argv: list[str]) -> dict | None:
+    """--label L, --file F, --dry-run, --list. Anything else is refused WITHOUT echoing it: keys must never go on the
+    command line (shell history, ps), and an error message must not print one either."""
+    out = {"label": None, "file": None, "dry_run": False, "list": False}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        name, eq, val = a.partition("=")
+        if a in ("--dry-run", "--list"):
+            out[a[2:].replace("-", "_")] = True
+        elif name in ("--label", "--file"):
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    return None
+                val = argv[i]
+            out[name[2:]] = val
+        else:
+            return None
+        i += 1
+    return out
+
+
+def cmd_import_keys(argv: list[str]) -> int:
+    from signer import imported as keystore
+    a = _import_args(argv[1:])
+    if a is None:
+        return _refuse("usage: signer import-keys --label LABEL [--file FILE] [--dry-run] [--list]\n"
+                       "(an argument wasn't understood and isn't shown: keys are read from stdin or --file, never "
+                       "from the command line)", 2)
+    label = a["label"] or ""
+    if not 0 < len(label) <= 40 or not set(label) <= _LABEL_OK:
+        return _refuse("--label is required: lower case letters, digits and : . _ - (up to 40), e.g. coindrop:100015", 2)
+    if sys.stdout.isatty():
+        return _refuse("import-keys runs without a terminal: use docker exec -i (not -t), and pipe the keys in")
+    if not a["file"] and sys.stdin.isatty():
+        return _refuse("import-keys reads keys from a pipe or --file, never typed at a terminal: "
+                       "<export script> | docker exec -i stegopay-signer signer import-keys --label ...")
+    seed_key = _seed_key()
+    if not seed_key:
+        return _refuse("set CDP_SEED_KEY: imported keys are only ever stored encrypted (the same key as the seed's)")
+    d = _data_dir()
+    try:
+        wallet = Wallet(store.load_seed(d, seed_key))   # also proves CDP_SEED_KEY is this signer's own
+        existing = keystore.load(d, seed_key)
+        if a["file"]:
+            try:
+                with open(a["file"]) as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                return _refuse("can't read the --file given; nothing was imported")
+        else:
+            lines = sys.stdin.read().splitlines()
+        new = keystore.parse_lines(lines, label)
+        before = {(k.family, k.address) for k in existing}
+        merged, added, skipped = keystore.merge(existing, new, wallet)
+        if added and not a["dry_run"]:
+            keystore.save(d, merged, seed_key)
+    except (keystore.ImportRefused, ValueError, FileNotFoundError) as e:
+        msg = str(e) if isinstance(e, (keystore.ImportRefused, ValueError)) else "no seed in the data folder"
+        return _refuse(f"{msg}\nnothing was imported")
+    except Exception as e:  # never print an unexpected error's text: it could quote its input
+        return _refuse(f"import-keys failed ({type(e).__name__}); nothing was imported")
+    groups: dict[tuple[str, str], list[int]] = {}
+    for k in new:
+        g = groups.setdefault((k.family, k.role), [0, 0])
+        g[0 if (k.family, k.address) not in before else 1] += 1
+    for (fam, role), (n_add, n_skip) in sorted(groups.items()):
+        print(f"{fam} {role}: {n_add} added, {n_skip} already imported")
+    if a["list"]:
+        for k in new:
+            print(f"  {k.family} {k.address}")
+    final = existing if a["dry_run"] else merged
+    if a["dry_run"]:
+        print("dry run: nothing written")
+    print(f"imported keys: {len(final)}, digest {keystore.digest(final)}")
+    if added and not a["dry_run"]:
+        print("Back them up now: signer keys backup <dir>. The recovery phrase does not cover imported keys.")
+    return 0
+
+
+def cmd_keys(argv: list[str]) -> int:
+    from signer import imported as keystore
+    sub = argv[1] if len(argv) > 1 else ""
+    d = _data_dir()
+    try:
+        if sub == "list" and (len(argv) == 2 or (len(argv) == 4 and argv[2] == "--network")):
+            keys = keystore.load(d, _seed_key())
+            net = argv[3] if len(argv) == 4 else None
+            for k in keys:
+                if net is None or net in k.networks:
+                    print(f"{k.family} {k.role} {k.address} {k.label}")
+            print(f"imported keys: {len(keys)}, digest {keystore.digest(keys)}")
+            return 0
+        if sub == "backup" and len(argv) == 3:
+            enc, man = keystore.backup(d, argv[2], _seed_key())
+            keys = keystore.load(d, _seed_key())
+            print(f"wrote {enc} (encrypted with CDP_SEED_KEY) and {man} (public list)")
+            print(f"imported keys: {len(keys)}, digest {keystore.digest(keys)}")
+            print("Copy both to two offline places, and keep CDP_SEED_KEY apart from them.")
+            return 0
+        if sub == "restore" and len(argv) == 3:
+            wallet = Wallet(store.load_seed(d, _seed_key()))
+            merged, added, skipped = keystore.restore(d, argv[2], _seed_key(), wallet)
+            print(f"{added} added, {skipped} already there")
+            print(f"imported keys: {len(merged)}, digest {keystore.digest(merged)}")
+            return 0
+    except (keystore.ImportRefused, ValueError, OSError) as e:
+        return _refuse(str(e) if not isinstance(e, OSError) else f"{type(e).__name__}: {e.strerror}")
+    except Exception as e:
+        return _refuse(f"keys {sub} failed ({type(e).__name__})")
+    return _refuse("usage: signer keys list [--network N] | keys backup <dir> | keys restore <file>", 2)
+
+
 def cmd_run() -> int:
     from signer import networks  # noqa: F401  registers network signers
     from signer.client import Signer
@@ -184,7 +316,16 @@ def cmd_run() -> int:
                         "(template: signer/default_policy.py in github.com/StegoPay/signer) and restart.", ", ".join(unset),
                         LEGACY_BUDGET_MULTIPLE)
     mnemonic = store.load_seed(d, _seed_key())
-    wallet = Wallet(mnemonic)
+    from signer import imported as keystore
+    from signer.keyring import Keyring
+    try:
+        imported = keystore.load(d, _seed_key())
+    except ValueError as e:
+        print(f"can't open {keystore.IMPORTED_FILE}: {e}", file=sys.stderr)
+        return 1
+    if imported:
+        logging.info("%d imported keys loaded (digest %s)", len(imported), keystore.digest(imported))
+    wallet = Keyring(Wallet(mnemonic), imported, policy)
     ln = _lightning(mnemonic, d)
     backup = None
     if ln:
@@ -198,8 +339,9 @@ def cmd_run() -> int:
 def cmd_ln_restore(argv: list[str]) -> int:
     """Merge an exit backup into this signer's Lightning wallet: after rebuilding a signer from the 24 words when the
     old data folder is gone, so the new wallet can exit those leaves even if the Spark operators later can't help.
-    The import itself needs no operators (SDK docs); whether the SDK connects while they are down is untested, so for
-    a real exit use `ln-decrypt` and Breez's CLI. Run it with `signer run` stopped (one wallet per storage folder)."""
+    The import needs no operators: on regtest the SDK connects, imports and plans the exit with no network at all
+    (tests/test_signer_ln_backup.py); on mainnet that is untested (it needs a real Breez API key). For the exit itself
+    use `ln-decrypt` and Breez's CLI. Run it with `signer run` stopped (one wallet per storage folder)."""
     from signer import ln_backup
     if len(argv) != 2:
         print("usage: signer ln-restore <backup file>", file=sys.stderr)
@@ -219,9 +361,16 @@ def cmd_ln_restore(argv: list[str]) -> int:
         return 1
     finally:
         ln.stop()
-    print(f"Restored the exit data of {r['imported_leaves']} leaves "
-          f"(skipped: {r['skipped_foreign_leaves']} not this wallet's, {r['skipped_conflicting_leaves']} conflicting, "
-          f"{r['skipped_chains']} where the wallet's own copy already works).")
+    kept = r["backup_leaves"] - len(r["missing_leaves"])
+    print(f"The wallet now holds the exit data of {kept} of the backup's {r['backup_leaves']} leaves "
+          f"(the SDK reports: {r['imported_leaves']} imported, {r['skipped_foreign_leaves']} not this wallet's, "
+          f"{r['skipped_conflicting_leaves']} conflicting, {r['skipped_chains']} where the wallet's own copy already "
+          "works).")
+    if r["missing_leaves"]:
+        print(f"{len(r['missing_leaves'])} leaves from the backup are not in the wallet: "
+              f"{', '.join(r['missing_leaves'])}. Their keys don't match these 24 words or the data is damaged. "
+              "Keep the backup file; don't delete anything.", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -278,6 +427,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_ln_restore(argv)
     if argv and argv[0] == "ln-decrypt":
         return cmd_ln_decrypt(argv)
+    if argv and argv[0] == "import-keys":
+        return cmd_import_keys(argv)
+    if argv and argv[0] == "keys":
+        return cmd_keys(argv)
     cmds = {"init": cmd_init, "import": cmd_import, "show": cmd_show, "run": cmd_run}
     if not argv or argv[0] not in cmds:
         print(__doc__)

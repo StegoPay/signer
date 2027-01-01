@@ -41,8 +41,10 @@ def exit_state(identity=ID_A, leaves=2, network="regtest"):
 
 
 # ------------------------------------------------------------------ a fake Breez SDK module
-def fake_breez(identity=ID_A):
-    """Enough of breez_sdk_spark for LightningWallet: connect, events, info, exit-state export and import."""
+def fake_breez(identity=ID_A, drop=()):
+    """Enough of breez_sdk_spark for LightningWallet: connect, events, info, exit-state export and import.
+    Leaves named in `drop` are counted as imported but not kept, as the real SDK does with a leaf whose keys don't
+    match the wallet (see test_real_sdk_counts_a_leaf_it_then_drops)."""
     b = types.SimpleNamespace()
     b.Network = types.SimpleNamespace(MAINNET="mainnet", REGTEST="regtest")
     b.default_config = lambda net: types.SimpleNamespace(network=net, api_key=None, lnurl_domain="breez.tips")
@@ -86,7 +88,8 @@ def fake_breez(identity=ID_A):
                 if p["leaf"]["owner_identity_public_key"] != identity:
                     foreign += 1
                     continue
-                self.leaves.setdefault(p["leaf"]["id"], p)
+                if p["leaf"]["id"] not in drop:
+                    self.leaves.setdefault(p["leaf"]["id"], p)
                 got += 1
             return types.SimpleNamespace(imported_leaves=got, skipped_foreign_leaves=foreign,
                                          skipped_conflicting_leaves=0, skipped_chains=0)
@@ -367,7 +370,33 @@ def test_restore_round_trip_into_a_fresh_wallet_from_the_same_words(tmp_path):
     assert json.loads(fresh.export_exit_state())["pedigrees"] == []
     got = ln_backup.restore(path, MN, fresh)
     assert got["imported_leaves"] == 3 and got["skipped_foreign_leaves"] == 0
+    assert got["backup_leaves"] == 3 and got["missing_leaves"] == []
     assert fresh.export_exit_state() == before                # every leaf and its exit transactions are back
+
+
+def test_restore_checks_the_wallet_really_kept_each_leaf(tmp_path):
+    """The SDK's imported_leaves counts a leaf before its last check, which can still drop it. Only a fresh export
+    says what the wallet can exit."""
+    b = fake_breez(drop={"leaf-1"})
+    doc = ln_backup.seal(exit_state(leaves=3), MN, "regtest", ID_A)
+    p = tmp_path / "b.json"
+    p.write_text(doc)
+    got = ln_backup.restore(str(p), MN, wallet(tmp_path, b))
+    assert got["imported_leaves"] == 3                        # what the SDK says
+    assert got["backup_leaves"] == 3 and got["missing_leaves"] == ["leaf-1"]
+
+
+def test_restore_of_an_export_we_cannot_read_skips_the_check(tmp_path):
+    b = fake_breez()
+    w = wallet(tmp_path, b)
+    p = tmp_path / "b.json"
+    p.write_text(ln_backup.seal(json.dumps({"version": 9, "network": "regtest", "identity_public_key": ID_A,
+                                            "pedigrees": []}), MN, "regtest", ID_A))
+    w.import_exit_state = lambda s: {"imported_leaves": 0, "skipped_foreign_leaves": 0,
+                                     "skipped_conflicting_leaves": 0, "skipped_chains": 0}
+    w.export_exit_state = lambda: "not json"
+    got = ln_backup.restore(str(p), MN, w)
+    assert got["backup_leaves"] == 0 and got["missing_leaves"] == []
 
 
 def test_restore_refuses_another_network(tmp_path):
@@ -418,8 +447,24 @@ def test_cli_restore_imports_into_this_signers_wallet(tmp_path, monkeypatch, cap
     monkeypatch.setattr(cli, "_lightning", lambda mnemonic, data: (w.start(), w)[1])
     (d / "b.json").write_text(ln_backup.seal(exit_state(leaves=2), MN, "regtest", ID_A))
     assert cli.main(["ln-restore", str(d / "b.json")]) == 0
-    assert "2 leaves" in capsys.readouterr().out
+    assert "2 of the backup's 2 leaves" in capsys.readouterr().out
     assert len(b.storages[str(d / "lightning")]) == 2       # in the wallet's own storage; the CLI stopped the wallet
+
+
+def test_cli_restore_fails_loudly_when_the_wallet_dropped_a_leaf(tmp_path, monkeypatch, capsys):
+    from signer import cli, store
+    d = tmp_path / "data"
+    d.mkdir()
+    store.save_seed(str(d), MN, None)
+    monkeypatch.setenv("CDP_DATA_DIR", str(d))
+    b = fake_breez(drop={"leaf-0"})
+    w = LightningWallet(MN, None, str(d / "lightning"), network="regtest", sdk=b)
+    monkeypatch.setattr(cli, "_lightning", lambda mnemonic, data: (w.start(), w)[1])
+    (d / "b.json").write_text(ln_backup.seal(exit_state(leaves=2), MN, "regtest", ID_A))
+    assert cli.main(["ln-restore", str(d / "b.json")]) == 1
+    out = capsys.readouterr()
+    assert "1 of the backup's 2 leaves" in out.out
+    assert "leaf-0" in out.err and "Keep the backup file" in out.err
 
 
 def test_cli_restore_without_lightning_says_so(tmp_path, monkeypatch, capsys):
@@ -454,3 +499,207 @@ def test_signer_loop_backs_up_and_never_stops_for_it(tmp_path):
     assert calls == [1]
     s2 = Signer("https://e", "t", Wallet(MN), policy(), store.Journal(str(tmp_path / "k.db")))
     s2.backup_lightning()                                     # no Lightning, no backup: nothing to do
+
+
+# ------------------------------------------------------------------ the real Breez SDK, offline
+# The tests above use a fake SDK. These run the pinned breez-sdk-spark itself (skipped where it isn't installed; the
+# signer's own CI installs it from requirements.txt). Nothing here touches the network: the SDK connects, imports,
+# exports and plans and builds an exit from local storage only (they also pass with all network denied by macOS's
+# sandbox-exec).
+# Each test makes a throwaway seed. The leaf is made up but owned by that seed: the SDK keeps an imported leaf only
+# when its verifying key is the wallet's key for that leaf id plus the operators' share, so the test derives it.
+SECP_P = 2 ** 256 - 2 ** 32 - 977
+SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+G_HEX = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+
+
+def _point(h):
+    raw = bytes.fromhex(h)
+    x = int.from_bytes(raw[1:], "big")
+    y = pow((x ** 3 + 7) % SECP_P, (SECP_P + 1) // 4, SECP_P)
+    return x, (y if y % 2 == raw[0] - 2 else SECP_P - y)
+
+
+def _add(p, q):
+    if p is None:
+        return q
+    if p == q:
+        lam = 3 * p[0] * p[0] * pow(2 * p[1], -1, SECP_P) % SECP_P
+    else:
+        lam = (q[1] - p[1]) * pow(q[0] - p[0], -1, SECP_P) % SECP_P
+    x = (lam * lam - p[0] - q[0]) % SECP_P
+    return x, (lam * (p[0] - x) - p[1]) % SECP_P
+
+
+def _mul(k, p):
+    r = None
+    while k:
+        if k & 1:
+            r = _add(r, p)
+        p, k = _add(p, p), k >> 1
+    return r
+
+
+def _hex(p):
+    return ("02" if p[1] % 2 == 0 else "03") + p[0].to_bytes(32, "big").hex()
+
+
+def _tx(prev_txid: bytes, value: int, sequence: int = 0xFFFFFFFF) -> bytes:
+    """Version-3 transaction, one input, a P2TR output and the zero-value P2A anchor Spark's transactions carry."""
+    import struct
+    return (struct.pack("<I", 3) + b"\x01" + prev_txid + struct.pack("<I", 0) + b"\x00" + struct.pack("<I", sequence)
+            + b"\x02" + struct.pack("<Q", value) + b"\x22\x51\x20" + b"\x07" * 32
+            + struct.pack("<Q", 0) + b"\x04\x51\x02\x4e\x73" + struct.pack("<I", 0))
+
+
+def _txid(raw: bytes) -> bytes:
+    return hashlib.sha256(hashlib.sha256(raw).digest()).digest()
+
+
+def _node(node_id, parent, node_tx, refund_tx, value, owner, status, verifying, share):
+    return {"id": node_id, "tree_id": "tree-1", "value": value, "parent_node_id": parent, "node_tx": node_tx.hex(),
+            "refund_tx": refund_tx.hex() if refund_tx else None, "direct_tx": None, "direct_refund_tx": None,
+            "direct_from_cpfp_refund_tx": None, "vout": 0, "verifying_public_key": verifying,
+            "owner_identity_public_key": owner,
+            "signing_keyshare": {"owner_identifiers": [], "threshold": 2, "public_key": share}, "status": status}
+
+
+@pytest.fixture
+def breez():
+    real = pytest.importorskip("breez_sdk_spark")
+
+    class Offline:
+        """The real module, with a config that starts no background work and sends every request to a closed local
+        port, so the SDK can't reach Spark's operators, Breez or a chain service. (Without the proxy,
+        prepare_recover_funds asks the operators about the leaves first.)"""
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        @staticmethod
+        def default_config(net):
+            cfg = real.default_config(net)
+            cfg.background_tasks_enabled = False
+            cfg.leaf_optimization_config.auto_enabled = False
+            cfg.token_optimization_config.auto_enabled = False
+            cfg.real_time_sync_server_url = None
+            cfg.proxy = real.ProxyConfig(host="127.0.0.1", port=9)
+            return cfg
+    return Offline()
+
+
+def owned_exit_state(breez, w, mnemonic, value=99000, tamper=False):
+    """A one-leaf exit state in the SDK's version-2 layout, for a leaf the wallet `w` (made from `mnemonic`) owns."""
+    import uuid
+    leaf_id = str(uuid.uuid4())
+    identity = w.info()["identity_pubkey"]
+    signers = breez.default_external_signers(mnemonic, None, breez.Network.REGTEST, None)
+    ours = w._call(signers.spark_signer.get_public_key_for_leaf(breez.ExternalTreeNodeId(id=leaf_id)))   # its loop
+    ours = bytes(ours.bytes).hex()                            # PublicKeyBytes: 33-byte compressed key
+    share = _hex(_mul(int.from_bytes(os.urandom(32), "big") % SECP_N, _point(G_HEX)))
+    verifying = _hex(_add(_point(ours), _point(share)))
+    if tamper:
+        verifying = _hex(_add(_point(verifying), _point(G_HEX)))
+    root = _tx(os.urandom(32), value + 1000)
+    leaf = _tx(_txid(root), value)
+    refund = _tx(_txid(leaf), value, sequence=2000)          # the refund waits out a relative timelock
+    return leaf_id, json.dumps({"version": 2, "network": "regtest", "identity_public_key": identity, "pedigrees": [{
+        "leaf": _node(leaf_id, "root-1", leaf, refund, value, identity, "Available", verifying, share),
+        "ancestors": [_node("root-1", None, root, None, value + 1000, None, "Splitted", G_HEX, G_HEX)]}]})
+
+
+def real_wallet(breez, tmp_path, name, mnemonic):
+    w = LightningWallet(mnemonic, None, str(tmp_path / name), network="regtest", sdk=breez)
+    w.start()
+    return w
+
+
+def test_real_sdk_backup_restores_into_a_fresh_wallet_that_can_plan_the_exit(breez, tmp_path):
+    """Lost storage, operators gone: the backup alone puts the leaf back, and the SDK builds the whole unilateral exit
+    (tree transactions with their CPFP children, the timelocked refund, the sweep) from it."""
+    from stego_core.keys import new_mnemonic
+    mn = new_mnemonic()
+    old = real_wallet(breez, tmp_path, "old", mn)
+    leaf_id, state = owned_exit_state(breez, old, mn)
+    old.import_exit_state(state)                              # as if the SDK had collected it from the operators
+    before = old.export_exit_state()
+    assert ln_backup.leaf_count(before) == 1
+    data = tmp_path / "data"
+    data.mkdir()
+    path = ln_backup.ExitBackup(old, mn, str(data)).run(now=True)[0]
+    old.stop()
+
+    new = real_wallet(breez, tmp_path, "new", mn)             # rebuilt from the words, empty storage
+    assert ln_backup.leaf_count(new.export_exit_state()) == 0 and new.info()["balance_sats"] == 0
+    got = ln_backup.restore(path, mn, new)
+    assert got["imported_leaves"] == 1 and got["backup_leaves"] == 1 and got["missing_leaves"] == []
+    assert json.loads(new.export_exit_state()) == json.loads(before)
+    assert new.info()["balance_sats"] == 99000
+
+    b = breez
+    q = new._call(new._sdk.prepare_recover_funds(request=b.PrepareRecoverFundsRequest(
+        fee_rate_sat_per_vbyte=2, funding_kind=b.CpfpFundingKind.P2WPKH(),
+        destination="bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080", selection=b.ExitLeafSelection.ALL())))
+    assert [(x.leaf_id, x.value_sats, x.method) for x in q.leaves] == [(leaf_id, 99000, b.RecoveryMethod.UNILATERAL)]
+    assert q.skipped == [] and q.funding.single_utxo_sats > 0
+    k = int.from_bytes(os.urandom(32), "big") % SECP_N        # a throwaway key for the fee UTXO
+    fee_utxo = b.CpfpInput.P2WPKH(txid=os.urandom(32).hex(), vout=0, value_sats=q.funding.single_utxo_sats + 10000,
+                                  pubkey=_hex(_mul(k, _point(G_HEX))))
+    r = new._call(new._sdk.recover_funds(request=b.RecoverFundsRequest(prepared=q, funding_inputs=[fee_utxo]),
+                                         signer=b.single_key_cpfp_signer(k.to_bytes(32, "big"))))
+    assert r.failed == []
+    steps = [(t.kind, t.node_id, bool(t.cpfp_tx_hex), t.csv_timelock_blocks) for t in r.transactions]
+    assert steps == [(b.RecoveryTxKind.NODE, "root-1", True, None), (b.RecoveryTxKind.NODE, leaf_id, True, None),
+                     (b.RecoveryTxKind.REFUND, leaf_id, True, 2000), (b.RecoveryTxKind.SWEEP, None, False, None)]
+    new.stop()
+
+
+def test_real_sdk_imports_the_decrypted_file_as_breez_cli_does(breez, tmp_path, monkeypatch):
+    """`signer ln-decrypt` output, read whole and passed to import_unilateral_exit_state: exactly what Breez's CLI
+    `advanced import-unilateral-exit-state --input-file` does (crates/breez-sdk/cli/src/command/advanced.rs, 0.32.0)."""
+    from signer import cli, store
+    from stego_core.keys import new_mnemonic
+    mn = new_mnemonic()
+    d = tmp_path / "data"
+    d.mkdir()
+    store.save_seed(str(d), mn, None)
+    monkeypatch.setenv("CDP_DATA_DIR", str(d))
+    old = real_wallet(breez, tmp_path, "old", mn)
+    _, state = owned_exit_state(breez, old, mn)
+    old.import_exit_state(state)
+    path = ln_backup.ExitBackup(old, mn, str(d)).run(now=True)[0]
+    old.stop()
+    out = tmp_path / "exit.json"
+    assert cli.main(["ln-decrypt", path, str(out)]) == 0
+
+    other = real_wallet(breez, tmp_path, "cli", mn)           # stands in for Breez's CLI wallet from the same words
+    r = other.import_exit_state(out.read_text())
+    assert r["imported_leaves"] == 1 and ln_backup.leaf_count(other.export_exit_state()) == 1
+    other.stop()
+
+
+def test_real_sdk_other_words_keep_nothing(breez, tmp_path):
+    from stego_core.keys import new_mnemonic
+    mn = new_mnemonic()
+    w = real_wallet(breez, tmp_path, "w", mn)
+    _, state = owned_exit_state(breez, w, mn)
+    w.stop()
+    stranger = real_wallet(breez, tmp_path, "s", new_mnemonic())
+    assert stranger.import_exit_state(state)["skipped_foreign_leaves"] == 1
+    assert ln_backup.leaf_count(stranger.export_exit_state()) == 0
+    stranger.stop()
+
+
+def test_real_sdk_counts_a_leaf_it_then_drops(breez, tmp_path):
+    """SDK 0.32.0 counts a leaf in imported_leaves before restore_leaves checks its keys, and then drops it. restore()
+    looks at a fresh export instead, so a damaged backup is reported, not taken as restored."""
+    from stego_core.keys import new_mnemonic
+    mn = new_mnemonic()
+    w = real_wallet(breez, tmp_path, "w", mn)
+    identity = w.info()["identity_pubkey"]
+    leaf_id, state = owned_exit_state(breez, w, mn, tamper=True)
+    p = tmp_path / "b.json"
+    p.write_text(ln_backup.seal(state, mn, "regtest", identity))
+    got = ln_backup.restore(str(p), mn, w)
+    assert got["imported_leaves"] == 1                        # the SDK's count
+    assert got["missing_leaves"] == [leaf_id]                 # what the wallet really kept: nothing
+    w.stop()

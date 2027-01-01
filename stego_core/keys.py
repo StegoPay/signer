@@ -7,7 +7,7 @@ Signer side: derive private keys from the seed.
 import hashlib
 import hmac
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from bip_utils import (Bip32Slip10Ed25519, Bip32Slip10Secp256k1, Bip39MnemonicGenerator, Bip39MnemonicValidator,
                        Bip39SeedGenerator, Bip39WordsNum, Bip44, Bip44Changes, Bip44Coins, Bip44Levels, Bip84,
@@ -35,10 +35,16 @@ XPUB_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron")
 # Families added after launch. Signers that predate them don't send their keys, so they are never
 # required: an account gets them when a newer signer registers or says hello.
 OPTIONAL_FAMILIES = ("dash", "zcash", "bitcoincash")
-# The same, for families that have only a hot address (no xpub): one account, deposits carry a memo / comment.
-OPTIONAL_HOT_ONLY = ("stellar", "ton")
+# The same, for families that send only a hot address at registration (no xpub). Stellar and TON: one account,
+# deposits carry a memo / comment. Nano: deposit accounts come from the signer's address pool, like Solana.
+OPTIONAL_HOT_ONLY = ("stellar", "ton", "nano")
 # One hot address and no xpub: deposits go to it with a tag (XRP destination tag, Stellar memo, TON comment).
-HOT_ONLY_FAMILIES = ("xrpl",) + OPTIONAL_HOT_ONLY
+HOT_ONLY_FAMILIES = ("xrpl", "stellar", "ton")
+# Nano: BIP-44 over SLIP-10 ed25519 with blake2b, m/44'/165'/{i}' (docs.nano.org key-management; Ledger, Trust
+# Wallet, Nault's "BIP39 mnemonic" import and the Nault Sweeper). Account 0, the first one those wallets show, is the
+# hot account; deposit accounts are 1, 2, 3... ed25519 keys have no public derivation, so the signer hands the
+# engine its deposit accounts in batches (an address pool job), as for Solana.
+NANO_PREFIX = "m/44'/165'"
 # TON: SLIP-10 ed25519 at m/44'/607'/0', wallet v4R2. Tonkeeper, MyTonWallet and Trust Wallet derive this wallet
 # from a BIP-39 phrase (stego_core/ton.py).
 TON_PATH = "m/44'/607'/0'"
@@ -71,6 +77,10 @@ def valid_mnemonic(m: str) -> bool:
 def deposit_path(family: str, index: int) -> str:
     if family == "solana":
         return f"m/44'/501'/{index}'/0'"
+    if family == "nano":
+        if not isinstance(index, int) or isinstance(index, bool) or not 1 <= index < 2**31:
+            raise ValueError("Nano deposit accounts start at 1 (account 0 is the hot account)")
+        return f"{NANO_PREFIX}/{index}'"
     if family in HOT_ONLY_FAMILIES:
         raise ValueError(f"{family} uses the hot address with a destination tag / memo / comment")
     return f"{_SECP[family][2]}/0'/0/{index}"
@@ -83,6 +93,8 @@ def hot_path(family: str) -> str:
         return f"m/44'/148'/{XLM_HOT_ACCOUNT}'"
     if family == "ton":
         return TON_PATH
+    if family == "nano":
+        return f"{NANO_PREFIX}/0'"
     return f"{_SECP[family][2]}/{HOT_ACCOUNT}'/0/0"
 
 
@@ -108,7 +120,7 @@ def address_from_xpub(family: str, xpub: str, index: int) -> str:
 class KeyPair:
     path: str
     address: str
-    private_key: bytes  # raw 32 bytes (secp256k1) or ed25519 seed (solana, stellar)
+    private_key: bytes = field(repr=False)  # raw 32 bytes (secp256k1) or ed25519 seed (solana, stellar, ton, nano); never in a repr
     public_key: bytes
 
 
@@ -139,12 +151,26 @@ class Wallet:
     def account_xpub(self, family: str) -> str:
         return self._secp_account(family, 0).PublicKey().ToExtended()
 
+    def _nano(self, index: int) -> KeyPair:
+        from stego_core import nano
+        node = Bip44.FromSeed(self._seed, Bip44Coins.NANO).Purpose().Coin().Account(index)
+        pub = node.PublicKey().RawCompressed().ToBytes()[1:]  # ed25519: drop bip_utils' 0x00 prefix
+        return KeyPair(f"{NANO_PREFIX}/{index}'", nano.account_of(pub), node.PrivateKey().Raw().ToBytes(), pub)
+
     def deposit_key(self, family: str, index: int) -> KeyPair:
         _check_index(index)
+        if family == "nano":
+            deposit_path(family, index)   # refuses index 0
+            return self._nano(index)
         if family == "solana":
             return self._pair(deposit_path(family, index), self._sol(index))
         node = self._secp_account(family, 0).Change(Bip44Changes.CHAIN_EXT).AddressIndex(index)
         return self._pair(deposit_path(family, index), node)
+
+    def deposit_addresses(self, family: str, count: int) -> list[str]:
+        """Deposit addresses 0..count-1, deriving the account once."""
+        chain = self._secp_account(family, 0).Change(Bip44Changes.CHAIN_EXT)
+        return [chain.AddressIndex(i).PublicKey().ToAddress() for i in range(count)]
 
     def _ton(self) -> KeyPair:
         from stego_core import ton
@@ -155,6 +181,8 @@ class Wallet:
     def hot_key(self, family: str) -> KeyPair:
         if family == "ton":
             return self._ton()
+        if family == "nano":
+            return self._nano(0)
         if family == "solana":
             return self._pair(hot_path(family), self._sol(SOL_HOT_ACCOUNT))
         if family == "stellar":
@@ -166,8 +194,14 @@ class Wallet:
         """Private key for a path the engine named; only deposit/hot paths are allowed."""
         if path == hot_path(family):
             return self.hot_key(family)
-        if family == "stellar":
-            raise ValueError(f"path {path!r} is not the stellar hot path")
+        if family in HOT_ONLY_FAMILIES:
+            raise ValueError(f"path {path!r} is not the {family} hot path")
+        if family == "nano":
+            parts = path.split("/")
+            if len(parts) == 4 and parts[:3] == ["m", "44'", "165'"] and parts[3].endswith("'") \
+                    and parts[3][:-1].isdigit() and parts[3][:-1] == str(int(parts[3][:-1])):
+                return self.deposit_key(family, int(parts[3][:-1]))
+            raise ValueError(f"path {path!r} is not a deposit or hot path for nano")
         prefix = deposit_path(family, 0)[:-1]
         if family == "solana":
             parts = path.split("/")
@@ -194,4 +228,4 @@ class Wallet:
 
 __all__ = ["Wallet", "KeyPair", "address_from_xpub", "deposit_path", "hot_path", "new_mnemonic",
            "valid_mnemonic", "ton_native_valid", "XPUB_FAMILIES", "OPTIONAL_FAMILIES", "OPTIONAL_HOT_ONLY",
-           "HOT_ONLY_FAMILIES", "Bip32Slip10Secp256k1"]
+           "HOT_ONLY_FAMILIES", "NANO_PREFIX", "Bip32Slip10Secp256k1"]

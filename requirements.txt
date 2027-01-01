@@ -1048,7 +1048,9 @@ ed25519-blake2b-fork==1.4.2 \
     --hash=sha256:f05b2584831ea98b83f16ac576a3f7a5b71913a7c0677ba0b5f7f8cba3ccd5ab \
     --hash=sha256:f3cc0523703bd1e5ccb4ca332d75b1011e74ad5b4c89c0cc7098a2d8a9588979 \
     --hash=sha256:fc13ddb5968e3b16fd6ed4fd6433b005a6e8c435bdc7f9214f1032f51a62ca17
-    # via bip-utils
+    # via
+    #   -r requirements-signer.in
+    #   bip-utils
 embit==0.8.0 \
     --hash=sha256:8bf4b10073c67400370ce523fb16f035fe759f6fdd987c579bdcc268d75ed770
     # via -r requirements-signer.in

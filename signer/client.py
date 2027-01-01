@@ -13,8 +13,10 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.6.2"
-FEATURES = ["withdrawal_batch"]   # job kinds newer than 1.0; the engine only sends them to signers that list them
+VERSION = "1.7.0"
+# job kinds newer than 1.0 (the engine only sends them to signers that list them); imported_keys: this signer can
+# hold a merchant's existing deposit keys (signer/imported.py) and reports them (hello "imported" + inventory)
+FEATURES = ["withdrawal_batch", "imported_keys"]
 LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
 LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
 
@@ -64,10 +66,24 @@ class Signer:
                 body["lightning"] = self.ln.info()
             except Exception as e:  # the Lightning wallet is having trouble: on-chain work goes on
                 log.warning("Lightning wallet info failed: %s", e)
+        if hasattr(self.wallet, "inventory"):
+            body["imported"] = {"count": len(self.wallet), "digest": self.wallet.inventory_digest()}
         r = self.http.post(f"{self.url}/v1/signer/hello", json=body)
         if r.status_code != 200:
             raise RuntimeError(f"engine refused hello ({r.status_code}): {r.text[:300]}")
-        return r.json()
+        out = r.json()
+        if out.get("inventory_wanted") and hasattr(self.wallet, "inventory"):
+            self.send_inventory()
+        return out
+
+    def send_inventory(self) -> None:
+        """The imported addresses (public data only). The engine activates an imported deposit address only when the
+        merchant's backend listed it too."""
+        body = {"digest": self.wallet.inventory_digest(), "keys": self.wallet.inventory()}
+        r = self.http.post(f"{self.url}/v1/signer/inventory", json=body)
+        if r.status_code != 200:
+            raise RuntimeError(f"engine refused the imported-key inventory ({r.status_code}): {r.text[:300]}")
+        log.info("sent the engine %d imported addresses", len(body["keys"]))
 
     def run_once(self, limit: int = 20) -> int:
         r = self.http.get(f"{self.url}/v1/signer/jobs", params={"limit": limit})

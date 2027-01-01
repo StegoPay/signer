@@ -20,6 +20,29 @@ def _kdf(passphrase: str, salt: bytes) -> bytes:
     return Scrypt(salt=salt, length=32, n=2 ** 15, r=8, p=1).derive(passphrase.encode())
 
 
+def seal(plaintext: bytes, seed_key: str, aad: bytes) -> dict:
+    """scrypt + AES-GCM under CDP_SEED_KEY, the seed file's scheme. `aad` names what is sealed, so one sealed file can't
+    be passed off as another."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    salt, nonce = os.urandom(16), os.urandom(12)
+    ct = AESGCM(_kdf(seed_key, salt)).encrypt(nonce, plaintext, aad)
+    return {"v": 1, "enc": "scrypt-aesgcm", "salt": base64.b64encode(salt).decode(),
+            "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
+
+
+def unseal(doc: dict, seed_key: str | None, aad: bytes) -> bytes:
+    if doc.get("enc") != "scrypt-aesgcm":
+        raise ValueError("unknown file format")
+    if not seed_key:
+        raise ValueError("this file is encrypted: set CDP_SEED_KEY")
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    try:
+        return AESGCM(_kdf(seed_key, base64.b64decode(doc["salt"]))).decrypt(
+            base64.b64decode(doc["nonce"]), base64.b64decode(doc["ct"]), aad)
+    except Exception:
+        raise ValueError("wrong CDP_SEED_KEY") from None
+
+
 def save_seed(data_dir: str, mnemonic: str, seed_key: str | None) -> str:
     path = os.path.join(data_dir, SEED_FILE)
     if os.path.exists(path):

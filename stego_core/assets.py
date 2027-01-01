@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 # Key families: every network in a family shares derivation paths and addresses.
 FAMILIES = ("bitcoin", "litecoin", "dogecoin", "evm", "tron", "solana", "xrpl", "dash", "zcash", "bitcoincash", "stellar",
-            "ton")
+            "ton", "nano")
 # One hot address per account; each customer is told the hot address plus a number (destination_tag): the XRP
 # destination tag, the Stellar memo (MEMO_ID) or the TON comment. Nothing to sweep.
 TAG_FAMILIES = ("xrpl", "stellar", "ton")
@@ -18,7 +18,7 @@ TAG_FAMILIES = ("xrpl", "stellar", "ton")
 class Network:
     id: str
     family: str
-    kind: str  # utxo | evm | tron | solana | xrpl | stellar | ton | lightning
+    kind: str  # utxo | evm | tron | solana | xrpl | stellar | ton | nano | lightning
     confirmations: int  # default before deposit.confirmed (solana/xrpl/stellar: finalized/validated/closed)
     chain_id: int | None = None
     native_asset: str = ""
@@ -77,6 +77,10 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
     # TON: final once a masterchain block holds the transaction (about a second); toncenter's index serves only
     # those. Live for an account once its signer sends a TON wallet and reports net_ton (max_fee.ton in policy).
     Network("ton", "ton", "ton", 0, native_asset="GRAM", default_on=False, signer_feature="net_ton"),
+    # Nano: a block is final once the network confirms it (cemented, usually under a second); the engine reads
+    # confirmed blocks only. Live for an account once its signer sends a Nano account and reports net_nano
+    # (max_fee.nano in policy; Nano has no fees, so the line is "0").
+    Network("nano", "nano", "nano", 0, native_asset="XNO", default_on=False, signer_feature="net_nano"),
     # Bitcoin over Lightning: the merchant's signer runs the wallet (Breez SDK on Spark) and reports payments,
     # final as soon as they settle. Nothing to scan or sweep. On for an account once its signer runs Lightning.
     Network("lightning", "lightning", "lightning", 0, native_asset="BTC-LN", default_on=False),
@@ -85,7 +89,8 @@ NETWORKS: dict[str, Network] = {n.id: n for n in [
 V2 = "assets_v2"
 # The first signer version that reports each feature (for "update your signer" messages).
 SIGNER_FEATURE_SINCE = {"assets_v2": "1.5.0", "net_optimism": "1.5.0", "net_avalanche": "1.5.0", "net_linea": "1.5.0",
-                        "net_bitcoincash": "1.6.0", "net_stellar": "1.6.0", "net_ton": "1.6.0"}
+                        "net_bitcoincash": "1.6.0", "net_stellar": "1.6.0", "net_ton": "1.6.0",
+                        "net_nano": "1.7.0"}
 
 ASSETS: dict[str, Asset] = {a.id: a for a in [
     Asset("BTC", "bitcoin", "BTC", 8),
@@ -139,10 +144,32 @@ ASSETS: dict[str, Asset] = {a.id: a for a in [
     # jetton/masters: decimals 6, symbol USD₮, metadata uri tether.to/usdt-ton.json).
     Asset("USDT-TON", "ton", "USDT", 6, "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe"),
     Asset("BTC-LN", "lightning", "BTC", 8),  # base unit: the satoshi, like BTC
+    # Nano: 1 XNO = 10^30 raw (docs.nano.org, "Units"). Amounts reach 39 digits: keep them ints, and display them with
+    # to_display (Decimal's default 28 digits would round them).
+    Asset("XNO", "nano", "XNO", 30),
 ]}
 
 # Assets customers can deposit / withdraw (POL is gas only).
 CUSTOMER_ASSETS = tuple(a for a in ASSETS if a != "POL")
+
+
+def to_display(base_units, decimals: int) -> str:
+    """Base units as a coin amount, every digit kept ("1.5", "0.000001", "123.456789012345678901234567890123").
+    Integer arithmetic: Decimal's default 28-digit precision would round Nano's 31-39 digit raw amounts."""
+    n = int(base_units)
+    sign, n = ("-" if n < 0 else ""), abs(n)
+    whole, frac = divmod(n, 10 ** decimals)
+    frac_s = str(frac).rjust(decimals, "0").rstrip("0") if decimals else ""
+    return f"{sign}{whole}" + (f".{frac_s}" if frac_s else "")
+
+
+def quote_base_units(amount_usd, rate, decimals: int) -> int:
+    """The base units that cover amount_usd at rate (USD per coin), rounded up. Exact (fractions), so it doesn't
+    depend on Decimal's precision: 10^30 raw per XNO would otherwise lose digits."""
+    from decimal import Decimal
+    from fractions import Fraction
+    q = Fraction(Decimal(str(amount_usd))) * 10 ** decimals / Fraction(Decimal(str(rate)))
+    return -((-q.numerator) // q.denominator)
 
 
 def asset(asset_id: str) -> Asset:
