@@ -168,31 +168,74 @@ signer show            print public keys and addresses
 signer init | import   manual setup (generate or restore a seed) for custom deployments
 signer ln-restore <file>        merge a Lightning exit backup into this signer's wallet (stop `run` first)
 signer ln-decrypt <file> <out>  write a Lightning exit backup's plain exit state, for Breez's CLI
-signer import-keys --label L [--file F] [--dry-run] [--list]   add existing deposit keys (see below)
+signer migrate <file | -> [--dry-run] [--no-restart]          move from your own wallet system in one go (see below)
+signer import-keys --label L [--file F] [--dry-run] [--list]   add existing deposit keys (lower level)
 signer keys list | backup <dir> | restore <file>                 imported keys: list, back up, restore
 ```
 
 Data lives in `/data` (mount a volume): `seed.json`, `policy.yaml`, `engine.json`, the signing journal.
 Set `CDP_SEED_KEY` to encrypt the seed at rest.
 
-### Bringing your existing deposit addresses
+### Moving from your own wallet system
 
-Moving from another system, you can keep your customers' existing Bitcoin, Litecoin and Dogecoin deposit addresses.
-The keys go into `imported-keys.enc` in the data folder, always encrypted with `CDP_SEED_KEY` (the command refuses
-without it). Keys are read only from a pipe or `--file`, never from the command line, and the command refuses a
-terminal, so nothing is echoed. Each line is JSON: `{"network": "dogecoin", "address": "D…", "role": "deposit",
-"format": "wif", "key": "…"}` (`format` may also be `hex`; compressed keys only). A key that doesn't make its
-address is refused, and one bad line means nothing is imported.
+Keep your customers' existing Bitcoin, Litecoin, Dogecoin and Solana (SOL, USDC) deposit addresses, and, if you
+like, your old hot wallet. Existing customers keep their address; new customers get a new one from this signer.
+
+1. Export one file from your old system, one address per line. JSON lines or CSV with a header:
+
+   ```
+   network,address,key,customer_id
+   litecoin,ltc1q...,T...,user_42
+   solana,9WzD...,5Kd3...,user_42
+   litecoin,ltc1q...,T...,              <- add a role column with "hot" on this line to keep it as the hot wallet
+   ```
+
+   `key` is the address's private key: WIF for Bitcoin, Litecoin and Dogecoin (compressed keys; `hex` also works);
+   for Solana the base58 secret key (64 bytes, as Phantom and `solana-keygen` export it), a 64-number JSON array, a
+   base58 32-byte seed, or hex. `customer_id` is your own id for the customer. Optional columns: `role` (`deposit`,
+   the default, or `hot`: no `customer_id`, at most one per network), `current` (`false`: watched, but the customer is
+   given a new address) and `format` (detected when left out).
+2. Run one command on this server. The file goes in on stdin or by path inside the container, never on the command line:
+
+   ```
+   docker exec -i stegopay-signer python -m signer.cli migrate - --dry-run < export.csv   # check only, shows the plan
+   docker exec -i stegopay-signer python -m signer.cli migrate - < export.csv
+   ```
+
+   It checks every key makes its address (one bad line: nothing is saved, and no key is ever printed), stores the keys
+   in `imported-keys.enc` encrypted with `CDP_SEED_KEY`, writes the `keys:` block in `policy.yaml` (keeping the file's
+   owner, mode and every other line; the old file stays as `policy.yaml.1`), writes an encrypted backup to
+   `data/backup/`, sends StegoPay the customer -> address list and the hot wallet address (public data only), and
+   restarts the signer. Running it again with the same file changes nothing. Without `CDP_SEED_KEY` it says how to
+   make one and stops.
+3. Confirm once. It prints a migration id, a 12-character confirm code and the counts per network. Check the counts,
+   then confirm with your API key:
+
+   ```
+   curl -X POST https://api.stegopay.com/v1/migrations/<id>/confirm -H "Authorization: Bearer $STEGOPAY_API_KEY" \
+        -H "Content-Type: application/json" -d '{"code": "<code>", "handover": "now"}'
+   ```
+
+   Leave out `"handover": "now"` until your old system has stopped watching those addresses; until then StegoPay
+   credits nothing sent to them. Later: `POST /v1/handover` with `{"network": "litecoin", "block": "now"}`. What your
+   old system left there is swept once to your hot wallet, credited to no one, and reported as `handover.swept`.
+4. Copy `data/backup/` to two offline places, keep `CDP_SEED_KEY` apart from it, and delete the export file. **Your
+   recovery phrase does not cover imported keys.**
+
+Why the confirm: this signer's token alone can only propose a list, and your API key alone can only confirm what the
+signer proposed, so neither stolen credential can send a customer's deposits elsewhere or change your hot wallet.
+An imported hot wallet is used only while this signer announces it, holds its key and you confirmed it. Once it is, stop
+your old system sending from it on Bitcoin, Litecoin and Dogecoin (both spending the same coins would clash). Imported
+keys only ever sign sweeps to your hot wallet; other tokens at those Solana addresses are left alone.
+
+Lower-level commands, for custom setups: `signer import-keys --label L` adds keys only (same line format, `role` and
+`customer_id` aside), then you allow them in `policy.yaml` (`keys: {dogecoin: {hot: seed, deposits: [seed, imported]}}`),
+post the customer list with `POST /v1/addresses/import` and restart. `signer keys list | backup <dir> | restore <file>`
+manage them:
 
 ```
-<your export> | docker exec -i stegopay-signer signer import-keys --label mystore --dry-run
-<your export> | docker exec -i stegopay-signer signer import-keys --label mystore
-docker exec stegopay-signer signer keys backup /data/backup     # then copy that folder off the server
+docker exec stegopay-signer python -m signer.cli keys backup /data/backup     # then copy that folder off the server
 ```
-
-Then allow them in `policy.yaml` (`keys: {dogecoin: {hot: seed, deposits: [seed, imported]}}`) and restart. Imported
-keys only ever sign sweeps to your hot wallet. **Your recovery phrase does not cover them**: keep the backup in two
-offline places and `CDP_SEED_KEY` apart from it.
 
 ## Develop
 

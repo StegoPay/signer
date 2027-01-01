@@ -2,6 +2,7 @@
 
 import importlib
 import logging
+import threading
 import time
 
 import httpx
@@ -13,10 +14,11 @@ from signer.policy import Policy
 from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 # job kinds newer than 1.0 (the engine only sends them to signers that list them); imported_keys: this signer can
-# hold a merchant's existing deposit keys (signer/imported.py) and reports them (hello "imported" + inventory)
-FEATURES = ["withdrawal_batch", "imported_keys"]
+# hold a merchant's existing deposit keys (signer/imported.py) and reports them (hello "imported" + inventory);
+# imported_hot: an imported hot wallet per network (hello "hot_overrides") and Solana keys, and `signer migrate`
+FEATURES = ["withdrawal_batch", "imported_keys", "imported_hot"]
 LN_REPORT_EVERY = 30              # seconds between Lightning payment reports when nothing happened
 LN_OVERLAP = 600                  # re-read this many seconds before the last report, in case one was late
 
@@ -53,6 +55,9 @@ class Signer:
         self.ln = ln                  # signer/lightning.py LightningWallet, or None
         self.backup = backup          # signer/ln_backup.py ExitBackup, or None
         self._ln_reported = 0.0
+        # set by SIGTERM (cli.cmd_run): leave the loop between jobs. `docker stop` and `signer migrate`'s restart use
+        # it; as PID 1 in a container the process would otherwise ignore SIGTERM.
+        self.stopping = threading.Event()
         self.http = client or httpx.Client(timeout=30)
         self.http.headers["Authorization"] = f"Bearer {token}"
 
@@ -68,6 +73,8 @@ class Signer:
                 log.warning("Lightning wallet info failed: %s", e)
         if hasattr(self.wallet, "inventory"):
             body["imported"] = {"count": len(self.wallet), "digest": self.wallet.inventory_digest()}
+            # the engine uses an imported hot wallet only once the merchant confirms that address (API or dashboard)
+            body["hot_overrides"] = self.wallet.hot_overrides()
         r = self.http.post(f"{self.url}/v1/signer/hello", json=body)
         if r.status_code != 200:
             raise RuntimeError(f"engine refused hello ({r.status_code}): {r.text[:300]}")
@@ -145,7 +152,7 @@ class Signer:
         self.hello()
         log.info("connected to %s", self.url)
         last_hello = time.time()
-        while True:
+        while not self.stopping.is_set():
             try:
                 if time.time() - last_hello > 300:
                     self.hello()
@@ -162,7 +169,8 @@ class Signer:
                     if self.ln:
                         self.ln.changed.wait(idle_sleep)   # a payment arriving wakes the loop at once
                     else:
-                        time.sleep(idle_sleep)
+                        self.stopping.wait(idle_sleep)
             except (httpx.HTTPError, RuntimeError, TimeoutError) as e:
                 log.warning("engine unreachable or refused: %s", e)
-                time.sleep(10)
+                self.stopping.wait(10)
+        log.info("stopped")

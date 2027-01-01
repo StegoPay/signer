@@ -59,6 +59,14 @@ def _deposit_ref_ok(wallet, network: str, family: str, path: str) -> bool:
     return not ik.is_ref(path) and _is_deposit_path(family, path)
 
 
+def _hot(wallet, network: str, family: str) -> tuple[str, str]:
+    """(hot address, how jobs name its key) on this network. With a Keyring, policy.yaml may name an imported hot
+    wallet (keys.<network>.hot): it is then the only hot wallet there, and the seed's hot key is refused."""
+    if hasattr(wallet, "hot_ref"):
+        return wallet.hot_key(family, network).address, wallet.hot_ref(network)
+    return wallet.hot_key(family).address, hot_path(family)
+
+
 def handle(job: dict, wallet: Wallet, policy: Policy, journal: Journal, ln=None) -> dict:
     """Returns the body to POST back: {"status": "signed", "signed": {...}} or {"status": "refused", ...}.
     ln: the Lightning wallet (signer/lightning.py), or None when this signer doesn't run Lightning."""
@@ -143,8 +151,7 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
     ns = signer_for(network)
     tx = payload["tx"]
     insp: Inspection = ns.inspect(network, kind, tx, wallet)
-    hot = wallet.hot_key(family).address
-    hp = hot_path(family)
+    hot, hp = _hot(wallet, network, family)
 
     cap = policy.fee_cap(network)
     if cap < 0:

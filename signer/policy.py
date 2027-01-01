@@ -30,7 +30,10 @@ def _int(v, what) -> int:
 def _keys_block(block) -> dict[str, dict]:
     """keys:                                 (absent = the seed for everything, as before)
          dogecoin: { hot: seed, deposits: [seed, imported] }
-    Which keys may sign on a network. Imported deposit keys sign sweeps only where this lists them."""
+         litecoin: { hot: "imported:ltc1q...", deposits: [seed, imported] }
+    Which keys may sign on a network. Imported deposit keys sign sweeps only where this lists them. hot: imported:<a>
+    makes that imported hot key the network's one hot wallet: sweeps go to it, payouts come from it, and the seed's
+    hot wallet signs nothing there (signer/keyring.py checks the key exists)."""
     from stego_core.imported import IMPORT_FAMILIES
     if block is None:
         return {}
@@ -46,10 +49,9 @@ def _keys_block(block) -> dict[str, dict]:
             raise PolicyError(f"keys.{n} must be a mapping with hot and deposits")
         hot = c.get("hot", "seed")
         if hot != "seed":
-            if isinstance(hot, str) and hot.startswith("imported:"):
-                raise PolicyError(f"keys.{n}.hot: an imported hot wallet isn't supported in this signer version; "
-                                  "use hot: seed")
-            raise PolicyError(f"keys.{n}.hot must be seed")
+            from stego_core.imported import is_ref
+            if not (is_ref(hot) and len(hot) <= 120 and " " not in hot):
+                raise PolicyError(f"keys.{n}.hot must be seed or imported:<address of an imported hot key>")
         deps = c.get("deposits", ["seed"])
         if not isinstance(deps, list) or not deps or any(d not in ("seed", "imported") for d in deps):
             raise PolicyError(f"keys.{n}.deposits must list seed and/or imported")

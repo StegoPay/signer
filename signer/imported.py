@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from stego_core import imported as ik
 from stego_core.assets import NETWORKS
 from stego_core.keys import KeyPair, Wallet
-from signer import store
+from signer import fsutil, store
 
 IMPORTED_FILE = "imported-keys.enc"
 AAD = b"cdp-imported-v1"
@@ -47,7 +47,8 @@ class ImportedKey:
                 "script": self.script, "format": self.fmt, "label": self.label, "added_at": self.added_at}
 
     def keypair(self) -> KeyPair:
-        return KeyPair(ik.ref(self.address), self.address, self.private_key, ik.public_key(self.private_key))
+        return KeyPair(ik.ref(self.address), self.address, self.private_key,
+                       ik.public_key(self.private_key, self.family))
 
     def __str__(self) -> str:
         return f"imported {self.role} key {self.family}:{self.address}"
@@ -59,7 +60,8 @@ def digest(keys) -> str:
 
 # ------------------------------------------------------------------ reading input
 def parse_lines(lines, label: str, now: int | None = None) -> list[ImportedKey]:
-    """One JSON object per line: {"network", "address", "role", "format", "key"[, "networks"]}. Every line is checked
+    """One JSON object per line: {"network", "address", "role", "format", "key"[, "networks"]} ("format" may be left
+    out: it is read from the key's shape). Every line is checked
     (the key must make the stated address) before anything is accepted; all problems are reported together."""
     if not isinstance(label, str) or not 0 < len(label) <= 64:
         raise ImportRefused("--label is required (up to 64 characters), e.g. coindrop:100015")
@@ -94,6 +96,13 @@ def _parse_one(raw: str, label: str, now: int) -> ImportedKey:
         raise ImportRefused("not valid JSON (one object per line)") from None
     if not isinstance(d, dict):
         raise ImportRefused("not a JSON object")
+    return parse_record(d, label, now)
+
+
+def parse_record(d: dict, label: str, now: int) -> ImportedKey:
+    """One key: {"network", "address", "key"[, "role", "format", "networks"]}. The key must make the address. No
+    message here quotes the key, the format field or the address as given (a swapped column would put a key there):
+    only the address the key makes, which is public."""
     network, address = d.get("network"), d.get("address")
     if not isinstance(address, str) or not 0 < len(address) <= 100:
         raise ImportRefused("address missing")
@@ -104,7 +113,7 @@ def _parse_one(raw: str, label: str, now: int) -> ImportedKey:
         raise ImportRefused(f"{network} keys can't be imported yet (only {', '.join(ik.IMPORT_FAMILIES)})")
     role = d.get("role", "deposit")
     if role not in ik.ROLES:
-        raise ImportRefused(f"role must be one of {', '.join(ik.ROLES)} (hot wallets come later)")
+        raise ImportRefused(f"role must be one of {', '.join(ik.ROLES)}")
     networks = d.get("networks", [n.id for n in NETWORKS.values() if n.family == family])
     if not isinstance(networks, list) or not networks or \
             any(n not in NETWORKS or NETWORKS[n].family != family for n in networks):
@@ -115,9 +124,10 @@ def _parse_one(raw: str, label: str, now: int) -> ImportedKey:
         raise ImportRefused(str(e)) from None
     made = ik.address_for_key(family, priv)
     if made != address:
-        raise ImportRefused(f"the key does not match {address} (it makes {made}): exported for the wrong address?")
-    return ImportedKey(address, family, tuple(sorted(set(networks))), role, ik.SCRIPT[family], d.get("format"),
-                       label, now, priv)
+        raise ImportRefused(f"the key does not match the address on that line (the key makes {made}): exported for "
+                            "the wrong address, or columns swapped?")
+    fmt = d.get("format") or ik.detect_format(family, d.get("key"))
+    return ImportedKey(address, family, tuple(sorted(set(networks))), role, ik.SCRIPT[family], fmt, label, now, priv)
 
 
 def merge(existing: list[ImportedKey], new: list[ImportedKey], wallet: Wallet) -> tuple[list[ImportedKey], int, int]:
@@ -148,7 +158,11 @@ def merge(existing: list[ImportedKey], new: list[ImportedKey], wallet: Wallet) -
 def _seed_addresses(wallet: Wallet, families) -> dict[str, set[str]]:
     out = {}
     for f in families:
-        out[f] = {wallet.hot_key(f).address, *wallet.deposit_addresses(f, SEED_CHECK_INDEXES)}
+        if f == "solana":   # ed25519: no shared chain to walk, each account on its own
+            deps = [wallet.deposit_key(f, i).address for i in range(SEED_CHECK_INDEXES)]
+        else:
+            deps = wallet.deposit_addresses(f, SEED_CHECK_INDEXES)
+        out[f] = {wallet.hot_key(f).address, *deps}
     return out
 
 
@@ -186,7 +200,10 @@ def load(data_dir: str, seed_key: str | None) -> list[ImportedKey]:
 
 
 def _write_sealed(path: str, keys: list[ImportedKey], seed_key: str) -> None:
+    """Atomic rewrite. The file gets the owner of seed.json next to it: `docker exec -u 0` would otherwise leave a
+    root-owned file the signer (uid 10001) can't read, and it would stop at its next start."""
     doc = {"kind": "imported-keys", **store.seal(_encode(keys), seed_key, AAD)}
+    owner = fsutil.signer_owner(os.path.dirname(path) or ".")
     tmp = f"{path}.tmp-{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -194,9 +211,11 @@ def _write_sealed(path: str, keys: list[ImportedKey], seed_key: str) -> None:
             json.dump(doc, f)
             f.flush()
             os.fsync(f.fileno())
+        fsutil.give(tmp, owner)
         if os.path.exists(path):  # keep the last version: a bad write never loses the only copy
             shutil.copy2(path, path + ".1")
             os.chmod(path + ".1", 0o600)
+            fsutil.give(path + ".1", owner)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):
@@ -227,10 +246,15 @@ def backup(data_dir: str, dest_dir: str, seed_key: str | None) -> tuple[str, str
     keys = load(data_dir, seed_key)
     if not keys:
         raise ImportRefused("no imported keys to back up")
+    owner = fsutil.signer_owner(data_dir)
     os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+    fsutil.give(dest_dir, owner)
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    enc = os.path.join(dest_dir, f"imported-keys-{stamp}.enc")
-    man = os.path.join(dest_dir, f"imported-keys-{stamp}.json")
+    for n in range(1, 1000):    # two backups in the same second get -2, -3...
+        name = f"imported-keys-{stamp}" + (f"-{n}" if n > 1 else "")
+        enc, man = os.path.join(dest_dir, name + ".enc"), os.path.join(dest_dir, name + ".json")
+        if not os.path.exists(enc) and not os.path.exists(man):
+            break
     fd = os.open(enc, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as f, open(os.path.join(data_dir, IMPORTED_FILE), "rb") as src:
         f.write(src.read())
@@ -239,6 +263,8 @@ def backup(data_dir: str, dest_dir: str, seed_key: str | None) -> tuple[str, str
     fd = os.open(man, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(manifest(keys), f, indent=1)
+    fsutil.give(enc, owner)
+    fsutil.give(man, owner)
     return enc, man
 
 
