@@ -27,6 +27,36 @@ def _int(v, what) -> int:
     return n
 
 
+def _keys_block(block) -> dict[str, dict]:
+    """keys:                                 (absent = the seed for everything, as before)
+         dogecoin: { hot: seed, deposits: [seed, imported] }
+    Which keys may sign on a network. Imported deposit keys sign sweeps only where this lists them."""
+    from stego_core.imported import IMPORT_FAMILIES
+    if block is None:
+        return {}
+    if not isinstance(block, dict):
+        raise PolicyError("keys: must be a mapping of network -> {hot, deposits}")
+    out = {}
+    for n, c in block.items():
+        if n not in NETWORKS:
+            raise PolicyError(f"unknown network {n} in keys")
+        if NETWORKS[n].family not in IMPORT_FAMILIES:
+            raise PolicyError(f"keys.{n}: {n} can't use imported keys in this signer version")
+        if not isinstance(c, dict):
+            raise PolicyError(f"keys.{n} must be a mapping with hot and deposits")
+        hot = c.get("hot", "seed")
+        if hot != "seed":
+            if isinstance(hot, str) and hot.startswith("imported:"):
+                raise PolicyError(f"keys.{n}.hot: an imported hot wallet isn't supported in this signer version; "
+                                  "use hot: seed")
+            raise PolicyError(f"keys.{n}.hot must be seed")
+        deps = c.get("deposits", ["seed"])
+        if not isinstance(deps, list) or not deps or any(d not in ("seed", "imported") for d in deps):
+            raise PolicyError(f"keys.{n}.deposits must list seed and/or imported")
+        out[n] = {"hot": hot, "deposits": frozenset(deps)}
+    return out
+
+
 class Policy:
     def __init__(self, data: dict):
         if not isinstance(data, dict) or data.get("version") != 1:
@@ -62,6 +92,7 @@ class Policy:
         for n in list(self.max_fee) + list(self.max_topup) + list(self.max_fee_24h) + list(self.max_topup_24h):
             if n not in NETWORKS:
                 raise PolicyError(f"unknown network {n}")
+        self.keys = _keys_block(data.get("keys"))
         self.digest = hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
     @classmethod
@@ -96,8 +127,21 @@ class Policy:
     def withdrawal_caps(self, asset: str) -> tuple[int, int] | None:
         return self.caps.get(asset)
 
+    def deposit_sources(self, network: str) -> set[str]:
+        """Which keys may sign sweeps on this network: "seed" (always) and "imported" when the keys: block says so."""
+        return set(self.keys.get(network, {}).get("deposits", {"seed"}))
+
+    def hot_ref(self, network: str) -> str:
+        return self.keys.get(network, {}).get("hot", "seed")
+
     def is_cold(self, network: str, address: str) -> bool:
         cold = self.cold.get(network, set())
         if NETWORKS[network].family == "evm":
             return address.lower() in {c.lower() for c in cold}
+        if network == "nano":  # nano_ or xrb_, one account
+            from stego_core import nano
+            try:
+                return nano.canonical(address) in {nano.canonical(c) for c in cold if nano.valid_account(c)}
+            except ValueError:
+                return False
         return address in cold

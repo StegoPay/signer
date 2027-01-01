@@ -71,6 +71,14 @@ def _aad(head: dict) -> bytes:
     return json.dumps(head, sort_keys=True, separators=(",", ":")).encode()
 
 
+def leaf_ids(exit_state: str) -> set[str] | None:
+    """The leaf ids in an export, or None if its layout isn't one we can read."""
+    try:
+        return {p["leaf"]["id"] for p in json.loads(exit_state)["pedigrees"]}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
 def leaf_count(exit_state: str) -> int | None:
     """How many leaves an export holds, or None if its layout isn't one we can read (it's the SDK's to define)."""
     try:
@@ -208,7 +216,10 @@ class ExitBackup:
 # ------------------------------------------------------------------ restore
 def restore(path: str, mnemonic: str, ln) -> dict:
     """Merge a backup into a running Lightning wallet made from the same words. Works with the operators down.
-    Returns the SDK's counts (imported_leaves, skipped_foreign_leaves, skipped_conflicting_leaves, skipped_chains)."""
+    Returns the SDK's counts (imported_leaves, skipped_foreign_leaves, skipped_conflicting_leaves, skipped_chains),
+    plus backup_leaves and missing_leaves: the backup's leaves that a fresh export doesn't hold. SDK 0.32.0 counts a
+    leaf in imported_leaves before its last check (its keys must be this wallet's), which can still drop it, so only
+    the export says what the wallet can exit."""
     with open(path) as f:
         b = open_backup(f.read(), mnemonic)
     if b["network"] != ln.network:
@@ -217,4 +228,9 @@ def restore(path: str, mnemonic: str, ln) -> dict:
     if b["identity_pubkey"] != me:
         raise BackupError(f"this backup is from another Lightning wallet ({b['identity_pubkey'][:12]}..., this one "
                           f"is {me[:12]}...)")
-    return ln.import_exit_state(b["exit_state"])
+    r = ln.import_exit_state(b["exit_state"])
+    want = leaf_ids(b["exit_state"]) or set()
+    have = leaf_ids(ln.export_exit_state())
+    r["backup_leaves"] = len(want)
+    r["missing_leaves"] = sorted(want - have) if have is not None else []
+    return r

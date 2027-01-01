@@ -33,7 +33,7 @@ your server                                  StegoPay API (hosted)
   `allowed_assets`, its caps under `withdrawals`, and `max_fee.lightning` (sats per payment). Each payout is recorded
   before it is paid and is paid under a fixed idempotency key, so a retry or a restart never pays it twice. No channels
   or liquidity to manage. Without the key, nothing changes.
-- **Lightning exit backup** (next release). The 24 words restore the Lightning wallet while the Spark network runs.
+- **Lightning exit backup** (since 1.6). The 24 words restore the Lightning wallet while the Spark network runs.
   Leaving without Spark's operators (a unilateral exit) also needs the wallet's pre-signed exit transactions, which
   live only in its storage. The signer keeps an encrypted copy of them in the data folder as `ln-exit-backup-….json`,
   updated when they change. It is encrypted with a key made from your 24 words, so only you can read it. Set
@@ -41,6 +41,30 @@ your server                                  StegoPay API (hosted)
   there: for example add `-v /mnt/backup:/backup` to `docker run` and `CDP_LN_BACKUP_DIR=/backup` to `signer.env`.
   It is never sent anywhere. `signer ln-decrypt` turns it back into the file Breez's own CLI imports for the
   exit.
+  - **Restore, Spark operators still up:** nothing to do. A wallet restored from the 24 words fetches the exit data again.
+    If you rebuilt the signer and the old data folder is gone, you can still merge the backup in: stop `signer run`,
+    then run `signer ln-restore <file>`. It prints how many of the backup's leaves the wallet now holds. It exits
+    with an error, and names the leaves, if any leaf didn't go in.
+  - **Exit, operators gone:** on a machine you trust, with the backup file and the 24 words:
+    1. `signer ln-decrypt <file> exit.json`. This needs only the seed.
+    2. Build Breez's CLI at the SDK version the signer pins (0.32.0):
+       `git clone --branch 0.32.0 https://github.com/breez/spark-sdk`, then
+       `cd spark-sdk/crates/breez-sdk/cli && cargo run -- --network mainnet -d <dir>`.
+       Put the same 24 words in `<dir>/phrase` *before* the first run (otherwise the CLI makes a new wallet), with no
+       passphrase, and set `BREEZ_API_KEY`.
+    3. `advanced import-unilateral-exit-state --input-file exit.json`
+    4. `advanced recover-funds --all --fee-rate <sat/vB> --destination <your bc1 address> --output-file rec.json`.
+       It asks for a confirmed native-SegWit UTXO of yours to pay the fees (the pre-signed transactions pay none).
+       The CLI assumes a P2TR (`bc1p…`) UTXO. For a `bc1q…` UTXO, add `--funding-kind p2wpkh`.
+    5. Broadcast the packages it prints, top of the tree first. Run
+       `advanced check-recover-funds --input-file rec.json` after each one. The refund waits out its timelock, so the
+       exit takes days.
+    6. Delete `exit.json` and `<dir>/phrase`.
+  - **What's tested:** the tests run the pinned Breez SDK itself, with no network, and a throwaway seed. They write a
+    backup, restore it into a new wallet from the same words, and import the `ln-decrypt` output the way Breez's CLI
+    does. On the restored wallet the SDK then plans the unilateral exit and builds every transaction of it.
+    **Not yet tested:** a backup of real mainnet leaves, signed by the Spark operators, and the Breez CLI steps above
+    with real money. The restore commands on mainnet with the operators down are untested too.
 - **More EVM coins** (since 1.5): USDC on Polygon and Arbitrum, USDT on Arbitrum, EURC (Ethereum, Base), DAI and PYUSD
   (Ethereum), and three more networks with their coin and stablecoins: Optimism (ETH, USDC, USDT), Avalanche C-Chain
   (AVAX, USDC, USDT) and Linea (ETH, USDC). The same EVM keys and addresses; nothing new to back up. An existing signer
@@ -66,6 +90,13 @@ your server                                  StegoPay API (hosted)
   jetton fees, most of which comes back), and add `GRAM` and `USDT-TON` to `allowed_assets` with caps under `withdrawals`.
   The signer only signs a single transfer from its own wallet: Gram, or USDT through its own USDT wallet, with at
   most a numeric comment.
+- **Nano** (since 1.7): XNO. Each customer gets their own account at `m/44'/165'/i'` of the same 24 words (from 1);
+  the hot account is `m/44'/165'/0'`, the first account Ledger, Trust Wallet and Nault's BIP39 import show. Nano has
+  no fees: to take it, add `nano: "0"` under `max_fee` and `max_fee_per_24h`, and `XNO` to `allowed_assets` with caps
+  under `withdrawals` (amounts in raw: 1 XNO = 10^30). The signer signs only a short chain from one of its own
+  accounts: receive blocks, then at most one send, last. It reads the starting balance from that account's current
+  block, which must carry the account's own signature, so every amount is what really moves. Sweeps send only to the
+  hot account; payouts need your backend's authorization like every other coin.
 - **Outbound only.** No open ports; it polls the API for jobs.
 
 ## Install
@@ -137,10 +168,31 @@ signer show            print public keys and addresses
 signer init | import   manual setup (generate or restore a seed) for custom deployments
 signer ln-restore <file>        merge a Lightning exit backup into this signer's wallet (stop `run` first)
 signer ln-decrypt <file> <out>  write a Lightning exit backup's plain exit state, for Breez's CLI
+signer import-keys --label L [--file F] [--dry-run] [--list]   add existing deposit keys (see below)
+signer keys list | backup <dir> | restore <file>                 imported keys: list, back up, restore
 ```
 
 Data lives in `/data` (mount a volume): `seed.json`, `policy.yaml`, `engine.json`, the signing journal.
 Set `CDP_SEED_KEY` to encrypt the seed at rest.
+
+### Bringing your existing deposit addresses
+
+Moving from another system, you can keep your customers' existing Bitcoin, Litecoin and Dogecoin deposit addresses.
+The keys go into `imported-keys.enc` in the data folder, always encrypted with `CDP_SEED_KEY` (the command refuses
+without it). Keys are read only from a pipe or `--file`, never from the command line, and the command refuses a
+terminal, so nothing is echoed. Each line is JSON: `{"network": "dogecoin", "address": "D…", "role": "deposit",
+"format": "wif", "key": "…"}` (`format` may also be `hex`; compressed keys only). A key that doesn't make its
+address is refused, and one bad line means nothing is imported.
+
+```
+<your export> | docker exec -i stegopay-signer signer import-keys --label mystore --dry-run
+<your export> | docker exec -i stegopay-signer signer import-keys --label mystore
+docker exec stegopay-signer signer keys backup /data/backup     # then copy that folder off the server
+```
+
+Then allow them in `policy.yaml` (`keys: {dogecoin: {hot: seed, deposits: [seed, imported]}}`) and restart. Imported
+keys only ever sign sweeps to your hot wallet. **Your recovery phrase does not cover them**: keep the backup in two
+offline places and `CDP_SEED_KEY` apart from it.
 
 ## Develop
 

@@ -12,7 +12,7 @@ allowed_assets: [BTC, LTC, DOGE, ETH, ETH-BASE, ETH-ARB, BNB, USDT-ETH, USDC-ETH
                  USDT-POLYGON, USDC-BASE, TRX, USDT-TRON, SOL, USDC-SOL, XRP, DASH, ZEC, BTC-LN,
                  USDC-POLYGON, USDC-ARB, USDT-ARB, EURC-ETH, EURC-BASE, DAI-ETH, PYUSD-ETH,
                  ETH-OP, USDC-OP, USDT-OP, AVAX, USDC-AVAX, USDT-AVAX, ETH-LINEA, USDC-LINEA, BCH,
-                 XLM, USDC-XLM, GRAM, USDT-TON]
+                 XLM, USDC-XLM, GRAM, USDT-TON, XNO]
 
 # Withdrawal caps, base units (comment = per withdrawal / per rolling 24 h). Start small; raise as you grow.
 withdrawals:
@@ -57,6 +57,7 @@ withdrawals:
   USDC-XLM:     {{ max_per_withdrawal: "10000000000",           max_per_24h: "100000000000" }}           # 1,000 / 10,000 USDC (7 dp)
   GRAM:         {{ max_per_withdrawal: "1500000000000",         max_per_24h: "15000000000000" }}         # 1,500 / 15,000 GRAM
   USDT-TON:     {{ max_per_withdrawal: "1000000000",            max_per_24h: "10000000000" }}            # 1,000 / 10,000 USDT
+  XNO:          {{ max_per_withdrawal: "5000000000000000000000000000000000", max_per_24h: "50000000000000000000000000000000000" }} # 5,000 / 50,000 XNO (30 dp)
 
 # Highest network fee one transaction may pay, native base units. Missing network = all refused.
 max_fee:
@@ -80,6 +81,7 @@ max_fee:
   bitcoincash: "100000"           # 0.001 BCH
   stellar:  "100000"              # 0.01 XLM (Stellar charges the going rate, usually 0.00001 XLM)
   ton:      "100000000"           # 0.1 GRAM (a USDT payout counts the 0.05 GRAM sent along for gas; most returns)
+  nano:     "0"                   # Nano has no fees; this line turns Nano on
 
 # Total network fees this signer will pay per network in any rolling 24 hours (each transaction counts at
 # the most it could cost). Raise these if a busy day gets refused.
@@ -104,6 +106,7 @@ max_fee_per_24h:
   bitcoincash: "10000000"           # 0.1 BCH
   stellar:  "50000000"              # 5 XLM
   ton:      "20000000000"           # 20 GRAM
+  nano:     "0"                     # no fees on Nano
 
 # Gas sent to a deposit address before a token sweep (only to addresses this signer derives).
 gas_topup:
@@ -131,6 +134,12 @@ gas_topup:
 # Treasury transfers go ONLY to these addresses. Add your cold wallets, e.g.
 #   ethereum: ["0x..."]
 cold_addresses: {{}}
+
+# Moving from another system with your customers' existing deposit addresses? After `signer import-keys`, allow
+# those keys to sign sweeps on their network (Bitcoin, Litecoin and Dogecoin so far). Back them up with
+# `signer keys backup`: your recovery phrase does not cover imported keys.
+#   keys:
+#     dogecoin: {{ hot: seed, deposits: [seed, imported] }}
 """
 
 

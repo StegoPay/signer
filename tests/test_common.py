@@ -122,7 +122,7 @@ class TestAuth:
 # stegopay.com/docs/recovery tells merchants which path and address type to give another wallet. These checks derive
 # each address from that path with other libraries than the signer's (embit, eth-account, solders, base58), so the
 # guide and the signer can't drift apart. "abandon ... about" is the public BIP-39 test phrase: never a real one.
-def _recovery_address(kind: str, path: str, mnemonic: str = MN) -> str:
+def _recovery_address(kind: str, path: str, mnemonic: str = MN, passphrase: str = "") -> str:
     import base58
     from eth_account import Account
     from embit import bip32, bip39, script
@@ -130,7 +130,20 @@ def _recovery_address(kind: str, path: str, mnemonic: str = MN) -> str:
     from embit.hashes import hash160
     from embit.networks import NETWORKS as EMBIT
     from solders.keypair import Keypair
-    seed = bip39.mnemonic_to_seed(mnemonic)
+    seed = bip39.mnemonic_to_seed(mnemonic, passphrase)
+    if kind == "nano":
+        # SLIP-10 ed25519 (solders) gives the private key; the public key is ed25519 with blake2b-512 (libsodium's
+        # scalar multiplication, PyNaCl), and the account is written out here from docs.nano.org's encoding
+        import hashlib
+        from nacl.bindings import crypto_scalarmult_ed25519_base_noclamp
+        priv = Keypair.from_seed_and_derivation_path(seed, path).secret()
+        a = bytearray(hashlib.blake2b(priv, digest_size=64).digest()[:32])
+        a[0] &= 248
+        a[31] = (a[31] & 127) | 64
+        pub = crypto_scalarmult_ed25519_base_noclamp(bytes(a))
+        alphabet, check = "13456789abcdefghijkmnopqrstuwxyz", hashlib.blake2b(pub, digest_size=5).digest()[::-1]
+        n = (int.from_bytes(pub, "big") << 40) | int.from_bytes(check, "big")
+        return "nano_" + "".join(alphabet[(n >> (5 * (59 - i))) & 31] for i in range(60))
     if kind == "ton":
         # SLIP-10 ed25519 (solders) and bip_utils' own v4R2 encoder: what Tonkeeper, MyTonWallet and Trust Wallet
         # derive from a BIP-39 phrase (wallet v4R2, workchain 0, wallet id 698983191), shown non-bounceable (UQ...)
@@ -184,6 +197,7 @@ RECOVERY = {
     "xrpl": ("xrpl", None, "m/44'/144'/1'/0/0"),                          # one address; deposits use tags
     "stellar": ("stellar", None, "m/44'/148'/0'"),                        # SEP-0005 account 0; deposits use memos
     "ton": ("ton", None, "m/44'/607'/0'"),                                 # one v4R2 wallet; deposits use comments
+    "nano": ("nano", "m/44'/165'/{i}'", "m/44'/165'/0'"),                  # Ledger / Trust Wallet / Nault BIP39; i >= 1
 }
 
 
@@ -193,7 +207,7 @@ def test_recovery_guide_paths_give_the_signers_addresses(w, family):
     assert hot_path(family) == hot and w.hot_key(family).path == hot
     assert _recovery_address(kind, hot) == w.hot_key(family).address
     if dep:
-        for i in (0, 1, 7, 1000):
+        for i in (0, 1, 7, 1000) if family != "nano" else (1, 7, 1000):   # Nano index 0 is the hot account
             assert deposit_path(family, i) == dep.format(i=i)
             assert _recovery_address(kind, dep.format(i=i)) == w.deposit_key(family, i).address
 
@@ -215,6 +229,13 @@ def test_recovery_helper_matches_published_vectors():
     assert _cashaddr_p2pkh(bytes.fromhex("76a04053bda0a88bda5177b86a15c3b29f559873")) == \
         "bitcoincash:qpm2qsznhks23z7629mms6s4cwef74vcwvy22gdx6a"
     assert _recovery_address("cashaddr", "m/44'/145'/0'/0/0") == "bitcoincash:qqyx49mu0kkn9ftfj6hje6g2wfer34yfnq5tahq3q6"
+    # docs.nano.org/integration-guides/key-management, "Test Vectors": 24 words with the passphrase "some password"
+    nano_words = ("edge defense waste choose enrich upon flee junk siren film clown finish luggage leader kid quick brick "
+                  "print evidence swap drill paddle truly occur")
+    assert [_recovery_address("nano", f"m/44'/165'/{i}'", nano_words, "some password") for i in range(3)] == [
+        "nano_1pu7p5n3ghq1i1p4rhmek41f5add1uh34xpb94nkbxe8g4a6x1p69emk8y1d",
+        "nano_3phqgrqbso99xojkb1bijmfryo7dy1k38ep1o3k3yrhb7rqu1h1k47yu78gz",
+        "nano_3b5fnnerfrkt4me4wepqeqggwtfsxu8fai4n473iu6gxprfq4xd8pk9gh1dg"]
     # Trust Wallet's wallet-core test vector (tests/interface/TWStoredKeyTests.cpp, UpdateAddressWithMnemonic)
     assert _recovery_address("ton", "m/44'/607'/0'", "team engine square letter hero song dizzy scrub tornado "
                              "fabric divert saddle") == "UQDSRYDMMez8BdcOuPEiaR6aJZpO6EjlIwmOBFn14mMbnRah"

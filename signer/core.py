@@ -4,9 +4,10 @@ import logging
 import re
 import time
 
-from stego_core import auth, lightning as lnparse, utxo as utxo_core, zcash
+from stego_core import auth, imported as ik, lightning as lnparse, utxo as utxo_core, zcash
 from stego_core.assets import ASSETS, NETWORKS
-from stego_core.keys import Wallet, deposit_path, hot_path
+from stego_core.keys import Wallet, hot_path
+from signer.keyring import is_seed_deposit_path
 from signer.networks.base import Inspection, Refuse, signer_for
 from signer.lightning import idempotency_key
 from signer.policy import Policy
@@ -14,6 +15,7 @@ from signer.store import Journal
 
 log = logging.getLogger("cdp.signer")
 MAX_POOL_BATCH = 1000
+POOL_FAMILIES = ("solana", "nano")
 BATCH_FAMILIES = ("bitcoin", "litecoin", "dogecoin", "dash", "zcash", "bitcoincash")   # one transaction can pay several people
 MAX_WITHDRAWAL_BATCH = 100
 LN_ASSET = "BTC-LN"
@@ -36,19 +38,25 @@ def _same_address(network: str, a: str, b: str) -> bool:
             return False
     if network == "bitcoincash":  # CashAddr: with or without the prefix, upper case, or token-aware: one script
         return utxo_core.same_destination(network, a, b)
+    if network == "nano":  # nano_ and the older xrb_ spelling are the same account
+        from stego_core import nano
+        try:
+            return nano.canonical(a) == nano.canonical(b)
+        except ValueError:
+            return False
     return a == b
 
 
 def _is_deposit_path(family: str, path: str) -> bool:
-    try:
-        prefix = deposit_path(family, 0)[:-1]
-    except ValueError:
-        return False
-    if family == "solana":
-        parts = path.split("/")
-        return len(parts) == 5 and parts[:3] == ["m", "44'", "501'"] and parts[4] == "0'" \
-            and parts[3].endswith("'") and parts[3][:-1].isdigit() and path != hot_path(family)
-    return path.startswith(prefix) and path[len(prefix):].isdigit()
+    return is_seed_deposit_path(family, path)
+
+
+def _deposit_ref_ok(wallet, network: str, family: str, path: str) -> bool:
+    """A key a sweep may be signed with: a seed deposit key, or an imported deposit key where policy.yaml allows it
+    (wallet is then a signer.keyring.Keyring)."""
+    if hasattr(wallet, "is_deposit_ref"):
+        return wallet.is_deposit_ref(network, path)
+    return not ik.is_ref(path) and _is_deposit_path(family, path)
 
 
 def handle(job: dict, wallet: Wallet, policy: Policy, journal: Journal, ln=None) -> dict:
@@ -121,12 +129,14 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
     family = NETWORKS[network].family
 
     if kind == "address_pool":
-        if family != "solana" or payload.get("family") != "solana":
-            raise Refuse("address pools are only for solana")
+        # ed25519 families have no public derivation: the signer hands out deposit addresses in batches
+        if family not in POOL_FAMILIES or payload.get("family") != family:
+            raise Refuse("address pools are only for " + " and ".join(POOL_FAMILIES))
         start, count = int(payload["start"]), int(payload["count"])
-        if start < 0 or not 0 < count <= MAX_POOL_BATCH or start + count >= 2147483646:
+        first = 1 if family == "nano" else 0   # Nano account 0 is the hot account
+        if start < first or not 0 < count <= MAX_POOL_BATCH or start + count >= 2147483646:
             raise Refuse("bad pool range")
-        addrs = [{"index": i, "address": wallet.deposit_key("solana", i).address}
+        addrs = [{"index": i, "address": wallet.deposit_key(family, i).address}
                  for i in range(start, start + count)]
         return {"status": "signed", "signed": {"addresses": addrs}}, None, None
 
@@ -156,7 +166,7 @@ def _decide(job: dict, wallet: Wallet, policy: Policy, journal: Journal):
     wkey, spends = None, [(f"fee:{network}", insp.fee)] if insp.fee > 0 else []
     if kind == "sweep":
         for p in insp.signing_paths:
-            if not (_is_deposit_path(family, p) or (p == hp and p == insp.fee_payer_path)):
+            if not (_deposit_ref_ok(wallet, network, family, p) or (p == hp and p == insp.fee_payer_path)):
                 raise Refuse(f"sweep signs with {p}, which is not a deposit key")
         for t in insp.transfers:
             if not _same_address(network, t.to, hot):
