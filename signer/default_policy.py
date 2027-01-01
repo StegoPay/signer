@@ -135,11 +135,13 @@ gas_topup:
 #   ethereum: ["0x..."]
 cold_addresses: {{}}
 
-# Moving from another system with your customers' existing deposit addresses? After `signer import-keys`, allow
-# those keys to sign sweeps on their network (Bitcoin, Litecoin and Dogecoin so far). Back them up with
-# `signer keys backup`: your recovery phrase does not cover imported keys.
+# Moving from another system with your customers' existing deposit addresses? `signer migrate` writes this block
+# itself (Bitcoin, Litecoin, Dogecoin and Solana). `hot: "imported:<address>"` keeps your old hot wallet as the hot
+# wallet on that network, once you confirm it. Your recovery phrase does not cover imported keys: keep the backup
+# `signer migrate` makes in data/backup/ offline.
 #   keys:
 #     dogecoin: {{ hot: seed, deposits: [seed, imported] }}
+#     litecoin: {{ hot: "imported:ltc1q...", deposits: [seed, imported] }}
 """
 
 

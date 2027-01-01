@@ -9,6 +9,12 @@ ln-decrypt <backup file> <out>    write the backup's plain exit state, for Breez
 setup <token>  self-serve: make keys here, register them with the engine, write policy.yaml and the
                engine config, then show the recovery phrase to the person at the terminal (once).
 
+migrate <file> | - [--dry-run] [--no-restart]
+               move from your own wallet system in one go: checks each key against its address, stores the keys
+               encrypted (CDP_SEED_KEY), writes policy.yaml's keys: block, backs them up to /data/backup, and
+               sends StegoPay the public list (customer, network, address). Then confirm it once with the code
+               it prints. The file format is in signer/migrate.py and the README.
+
 import-keys --label L [--file F] [--dry-run] [--list]
                add existing deposit keys (JSON Lines on stdin or in F, never on the command line) to
                imported-keys.enc, encrypted with CDP_SEED_KEY. Each key must make the address given with it.
@@ -325,14 +331,21 @@ def cmd_run() -> int:
         return 1
     if imported:
         logging.info("%d imported keys loaded (digest %s)", len(imported), keystore.digest(imported))
-    wallet = Keyring(Wallet(mnemonic), imported, policy)
+    from signer.keyring import KeyringError
+    try:
+        wallet = Keyring(Wallet(mnemonic), imported, policy)
+    except KeyringError as e:
+        print(str(e), file=sys.stderr)
+        return 1
     ln = _lightning(mnemonic, d)
     backup = None
     if ln:
         from signer.ln_backup import ExitBackup
         backup = ExitBackup(ln, mnemonic, d, os.environ.get("CDP_LN_BACKUP_DIR") or None)
-    Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE)), ln=ln,
-           backup=backup).run_forever()
+    s = Signer(url, token, wallet, policy, store.Journal(os.path.join(d, store.JOURNAL_FILE)), ln=ln, backup=backup)
+    import signal
+    signal.signal(signal.SIGTERM, lambda *_: s.stopping.set())   # finish the job in hand, then exit (Docker restarts)
+    s.run_forever()
     return 0
 
 
@@ -429,6 +442,9 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_ln_decrypt(argv)
     if argv and argv[0] == "import-keys":
         return cmd_import_keys(argv)
+    if argv and argv[0] == "migrate":
+        from signer import migrate
+        return migrate.run(argv[1:], sys.stdin, sys.stdout, sys.stderr)
     if argv and argv[0] == "keys":
         return cmd_keys(argv)
     cmds = {"init": cmd_init, "import": cmd_import, "show": cmd_show, "run": cmd_run}

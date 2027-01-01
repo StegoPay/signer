@@ -194,7 +194,7 @@ def test_parse_refuses_a_key_for_another_address():
     ("not json", "not valid JSON"),
     (json.dumps({"network": "dogecoin"}), "address"),
     (json.dumps({"network": "ethereum", "address": "0x1", "role": "deposit", "format": "hex", "key": "00"}), "can't be imported yet"),
-    (json.dumps({"network": "dogecoin", "address": "D1", "role": "hot", "format": "wif", "key": "x"}), "role"),
+    (json.dumps({"network": "dogecoin", "address": "D1", "role": "cold", "format": "wif", "key": "x"}), "role"),
 ])
 def test_parse_refusals(raw, why):
     with pytest.raises(keystore.ImportRefused, match=why):
@@ -244,7 +244,7 @@ def test_policy_keys_block():
     ({"nowhere": {"hot": "seed", "deposits": ["seed"]}}, "unknown network"),
     ({"xrpl": {"hot": "seed", "deposits": ["seed", "imported"]}}, "can't use imported keys"),
     ({"ethereum": {"hot": "seed", "deposits": ["seed", "imported"]}}, "can't use imported keys"),
-    ({"dogecoin": {"hot": "imported:DTYzz", "deposits": ["seed"]}}, "hot wallet"),
+    ({"dogecoin": {"hot": "imported:", "deposits": ["seed"]}}, "imported hot key"),   # an imported hot needs an address
     ({"dogecoin": {"hot": "cold", "deposits": ["seed"]}}, "hot"),
     ({"dogecoin": {"hot": "seed", "deposits": ["seed", "paper"]}}, "deposits"),
     ({"dogecoin": {"hot": "seed", "deposits": []}}, "deposits"),
